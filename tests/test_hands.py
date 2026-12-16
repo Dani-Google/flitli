@@ -94,7 +94,40 @@ def test_filetree_builds_searches_and_lists(tmp_path):
 def test_filetree_respects_entry_limit(tmp_path):
     for i in range(30):
         (tmp_path / f"f{i}.txt").write_text("x")
-    assert build([tmp_path], max_entries=10)["truncated"] is True
+    data = build([tmp_path], max_entries=10)
+    assert data["truncated"] is True
+    assert len(data["folders"][str(tmp_path)]["files"]) == 10
+
+
+def test_filetree_zero_limit(tmp_path):
+    (tmp_path / "notes.txt").touch()
+    data = build([tmp_path], max_entries=0)
+    assert data["folders"] == {}
+    assert data["truncated"] is True
+
+
+def test_filetree_shares_limit_across_roots(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "docs").mkdir()
+    (first / "notes.txt").touch()
+    for i in range(5):
+        (second / f"f{i}.txt").touch()
+
+    data = build([first, second], max_entries=4)
+    assert data["folders"][str(first)] == {"dirs": ["docs"], "files": ["notes.txt"]}
+    assert len(data["folders"][str(second)]["files"]) == 2
+    assert data["truncated"] is True
+
+
+def test_filetree_skipped_entries_do_not_count(tmp_path):
+    (tmp_path / ".hidden").touch()
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "visible.txt").touch()
+    data = build([tmp_path], max_entries=2)
+    assert data["folders"][str(tmp_path)] == {"dirs": [], "files": ["visible.txt"]}
+    assert data["truncated"] is False
 
 
 # ------------------------------------------------------------- agent loop

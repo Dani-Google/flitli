@@ -32,41 +32,59 @@ def default_roots() -> list[Path]:
 
 
 def build(roots: list[Path], max_depth: int = MAX_DEPTH, max_entries: int = MAX_ENTRIES) -> dict:
-    """{"built": t, "roots": [...], "folders": {path: {"dirs": [...], "files": [...]}}}"""
+    """Build a folder index while respecting depth and entry limits."""
     folders: dict[str, dict[str, list[str]]] = {}
     count = 0
-    truncated = False
+    truncated = max_entries <= 0 and bool(roots)
+
     for root in roots:
         stack = [(root, 0)]
-        while stack:
+
+        while stack and count < max_entries:
             folder, depth = stack.pop()
-            try:
-                entries = list(os.scandir(folder))
-            except OSError:
-                continue
             dirs, files = [], []
-            for e in entries:
-                if e.name.startswith(".") and e.name not in {".config"}:
+
+            try:
+                with os.scandir(folder) as entries:
+                    for e in entries:
+                        if e.name.startswith(".") and e.name not in {".config"}:
+                            continue
+
+                        try:
+                            is_dir = e.is_dir(follow_symlinks=False)
+                        except OSError:
+                            continue
+
+                        if is_dir:
+                            if e.name in SKIP_DIRS:
+                                continue
+
+                            dirs.append(e.name)
+
+                            if depth < max_depth:
+                                stack.append((Path(e.path), depth + 1))
+                        else:
+                            files.append(e.name)
+
+                        count += 1
+
+                        # Enforce the shared entry limit during traversal.
+                        if count >= max_entries:
+                            break
+
+            except OSError:
+                if not dirs and not files:
                     continue
-                try:
-                    is_dir = e.is_dir(follow_symlinks=False)
-                except OSError:
-                    continue
-                if is_dir:
-                    if e.name in SKIP_DIRS:
-                        continue
-                    dirs.append(e.name)
-                    if depth < max_depth:
-                        stack.append((Path(e.path), depth + 1))
-                else:
-                    files.append(e.name)
-            count += len(dirs) + len(files)
+
             folders[str(folder)] = {"dirs": sorted(dirs), "files": sorted(files)}
+
             if count >= max_entries:
                 truncated = True
                 stack.clear()
+
         if truncated:
             break
+
     return {"built": time.time(), "roots": [str(r) for r in roots], "folders": folders, "truncated": truncated}
 
 
