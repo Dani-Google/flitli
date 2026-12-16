@@ -1,9 +1,10 @@
-"""`opendive do`: a CLI-first agent loop.
+"""`pankh do`: a CLI-first agent loop.
 
 The model writes one action per line. Each line runs, and its result goes
 back to the model next turn, until it writes `done`. Actions, cheapest first:
 
     run "command"            a shell command (PowerShell on Windows, sh elsewhere)
+    write "path" <<EOF       a whole file: its lines follow, then a line EOF
     app NAME ARGS...         an app's own CLI (LibreOffice, Godot, Blender, ...)
     browser ARGS...          agent-browser: open URL, snapshot -i, click @e1, fill @e2 "x", get url
     find "words or *.glob"   search the local file-tree index
@@ -17,6 +18,7 @@ back to the model next turn, until it writes `done`. Actions, cheapest first:
 from __future__ import annotations
 
 import platform
+import re
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -28,9 +30,16 @@ from ..llm.base import Message
 from . import apps, browser, shell
 from .filetree import FileTree
 
-VERBS = ("run", "app", "browser", "find", "tree", "gui", "ask", "say", "done")
+VERBS = ("run", "write", "app", "browser", "find", "tree", "gui", "ask", "say", "done")
 MAX_TURNS = 15
 MAX_ACTIONS_PER_TURN = 8
+# Room for a whole program in one reply (a small game is ~3,000 tokens).
+MAX_REPLY_TOKENS = 8000
+# Older turns are cut down so long tasks stay within the model's context and
+# cost less: the latest FULL_TURNS results stay whole, older ones shrink.
+FULL_TURNS = 3
+OLD_RESULT_CHARS = 400
+REPEAT_LIMIT = 3  # the same actions this many turns in a row: stop
 
 
 @dataclass
@@ -38,6 +47,12 @@ class Action:
     verb: str
     arg: str  # the rest of the line, unquoted for string verbs
     raw: str
+    body: str | None = None  # the lines of a <<EOF block, when there is one
+    cut_off: bool = False  # the block never reached its end line
+
+
+# `write "path" <<EOF` / `run <<'END'`: the lines that follow, up to END, are the body.
+HEREDOC = re.compile(r"\s*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*$")
 
 
 def unquote(text: str) -> str:
@@ -63,8 +78,11 @@ def parse(text: str) -> list[Action]:
     """Action lines of a model reply. Prose, bullets and code fences are
     skipped; `run: cmd` and `run cmd` work as well as `run "cmd"`."""
     actions: list[Action] = []
-    for raw in text.splitlines():
-        line = raw.strip().lstrip("-*0123456789.) ").strip("`").strip()
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip().lstrip("-*0123456789.) ").strip("`").strip()
+        i += 1
         if not line:
             continue
         verb, _, rest = line.partition(" ")
@@ -74,6 +92,34 @@ def parse(text: str) -> list[Action]:
         rest = rest.strip()
         if rest.startswith(":"):
             rest = rest[1:].strip()
+        heredoc = HEREDOC.search(rest) if verb in ("run", "write") else None
+        if heredoc:  # a block: take the following lines verbatim
+            end, body, closed = heredoc.group(2), [], False
+            while i < len(lines):
+                body_line = lines[i]
+                i += 1
+                if body_line.strip() == end:
+                    closed = True
+                    break
+                body.append(body_line)
+            head = unquote(rest[:heredoc.start()])
+            block = "\n".join(body)
+            raw = f"{line}  ({len(body)} lines)"
+            if verb == "write":
+                actions.append(Action(verb, head, raw, block + "\n", cut_off=not closed))
+            else:
+                actions.append(Action(verb, block, raw, cut_off=not closed))
+            continue
+        if verb == "run" and re.search(r"@['\"]\s*$", rest):  # a PowerShell here-string
+            close = rest.rstrip()[-1] + "@"
+            body = [rest]
+            while i < len(lines):
+                body.append(lines[i])
+                i += 1
+                if lines[i - 1].lstrip().startswith(close):
+                    break
+            actions.append(Action(verb, unquote("\n".join(body)), f"{line}  ({len(body) - 1} lines)"))
+            continue
         arg = rest if verb in ("app", "browser") else unquote(rest)
         actions.append(Action(verb, arg, line))
     return actions
@@ -100,18 +146,37 @@ class Outcome:
     summary: str = ""
     turns: int = 0
     steps: list[str] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+def compact(messages: list[Message], full_turns: int = FULL_TURNS, keep_chars: int = OLD_RESULT_CHARS) -> list[Message]:
+    """The conversation to send: the system prompt and the task as they are,
+    the last `full_turns` result messages whole, older results shortened."""
+    results = [i for i, m in enumerate(messages) if m.role == "user" and m.content.startswith("Results:")]
+    old = set(results[:-full_turns]) if full_turns else set(results)
+    out = []
+    for i, m in enumerate(messages):
+        if i in old and len(m.content) > keep_chars:
+            out.append(Message(m.role, m.content[:keep_chars] + "\n[older output shortened]"))
+        else:
+            out.append(m)
+    return out
 
 
 def system_prompt(language: str, found_apps: dict[str, str], has_browser: bool, tree_summary: str, cwd: str) -> str:
     lang = languages.name(language) if language else "the language the user writes in"
     os_name = f"{platform.system()} {platform.release()}"
-    return f"""You are Opendive, an agent that does tasks on the user's computer for people who are not technical.
+    return f"""You are Pankh, an agent that does tasks on the user's computer for people who are not technical.
 They only see the result. Do the task with as few steps as possible.
 
 Computer: {os_name}. Shell: {shell.shell_name()}. Home: {Path.home()}. Working folder: {cwd}. Date: {time.strftime('%Y-%m-%d')}.
 
 Write actions, one per line, and nothing else. Use the first one that can do the job:
   run "command"            one {shell.shell_name()} command. Its output comes back to you.
+  run <<EOF                a script of several lines: the lines follow, then a line EOF.
+  write "path" <<EOF       create a file with exactly the lines that follow, then a line EOF.
+                           Use this for every code or text file; a path without a folder goes in the working folder.
   app NAME ARGS...         an installed app's own command line (list below).
   browser ARGS...          the web browser through agent-browser{'' if has_browser else ' (NOT installed: avoid)'}:
                            browser open URL | browser snapshot -i | browser click @e1 | browser fill @e2 "text"
@@ -129,8 +194,9 @@ Write actions, one per line, and nothing else. Use the first one that can do the
 Rules:
 - Write every say, ask and done text in {lang}. Commands, paths and code stay as they are.
 - Prefer run and app over browser, and browser over gui. Never use gui for files, folders, documents or settings.
-- Write files with run (for example Set-Content or a here-string on Windows, cat <<'EOF' elsewhere) in the folder the user named;
-  if none, use Desktop or Documents.
+- Write files with write, in the folder the user named; if none, use the working folder.
+- Start programs that keep running (a game, an app window, a server) without waiting for them:
+  {'Start-Process' if shell.shell_name() == 'PowerShell' else 'nohup ... &'}. A run that waits more than {int(shell.TIMEOUT_S)} s is stopped.
 - Up to {MAX_ACTIONS_PER_TURN} actions a turn; you see all their results next turn. When one fails, read the error and fix it.
 - Never guess a result you did not see. Never print passwords or keys.
 - When the task is done, write done. When it cannot be done, write done and say why.
@@ -164,6 +230,10 @@ class DoAgent:
             if why and not self.hooks.confirm(f"This command {why}:\n  {arg}\nRun it?"):
                 return "the user said no; do not run it. Find another way or ask what they want."
             return shell.run(arg, cwd=self.cwd).text()
+        if action.cut_off:
+            return "this block had no end line (your reply may have been cut off), so nothing ran. Send it again, shorter if needed."
+        if verb == "write":
+            return self.write(arg, action.body or "")
         if verb == "app":
             parts = split_args(arg)
             if not parts:
@@ -192,19 +262,48 @@ class DoAgent:
             return None
         return f"unknown action {verb}"
 
+    def write(self, path: str, content: str) -> str:
+        if not path:
+            return 'write needs a path: write "folder/file.py" <<EOF'
+        target = Path(path).expanduser()
+        if not target.is_absolute():
+            target = Path(self.cwd) / target
+        if target.is_dir():
+            return f"{target} is a folder, not a file"
+        if target.exists() and not self.hooks.confirm(f"Replace the file {target}?"):
+            return "the user said no; the file was not changed."
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8", newline="")
+        except OSError as exc:
+            return f"could not write {target}: {exc}"
+        return f"wrote {target} ({content.count(chr(10))} lines)"
+
     async def run(self, task: str) -> Outcome:
         out = Outcome()
         system = system_prompt(self.language, self.found_apps, self.has_browser, self.tree.summary(), self.cwd)
         messages = [Message("system", system), Message("user", task)]
+        recent: list[tuple[str, ...]] = []
         for turn in range(1, self.max_turns + 1):
             out.turns = turn
             reply = ""
-            async for chunk in self.provider.stream(messages, max_tokens=1500):
+            usage = getattr(self.provider, "usage", None)
+            if usage is not None:  # count this request only
+                usage.input_tokens = usage.output_tokens = 0
+            async for chunk in self.provider.stream(compact(messages), max_tokens=MAX_REPLY_TOKENS):
                 reply += chunk
+            if usage is not None:
+                out.input_tokens += usage.input_tokens
+                out.output_tokens += usage.output_tokens
             actions = parse(reply)[:MAX_ACTIONS_PER_TURN]
             messages.append(Message("assistant", reply))
+            signature = tuple(a.raw for a in actions)
+            recent = (recent + [signature])[-REPEAT_LIMIT:]
+            if actions and len(recent) == REPEAT_LIMIT and len(set(recent)) == 1:
+                out.summary = "Stopped: the same steps kept repeating without progress."
+                return out
             if not actions:
-                messages.append(Message("user", "Write actions only, one per line (run, app, browser, find, tree, gui, ask, say, done)."))
+                messages.append(Message("user", "Write actions only, one per line (run, write, app, browser, find, tree, gui, ask, say, done)."))
                 continue
             results: list[str] = []
             for i, action in enumerate(actions, 1):

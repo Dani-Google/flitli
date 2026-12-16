@@ -1,9 +1,10 @@
-"""The `opendive` command.
+"""The `pankh` command.
 
-    opendive do "मेरे Desktop पर notes नाम का फ़ोल्डर बनाओ"
-    opendive do --voice --speak
-    opendive doctor
-    opendive languages
+    pankh do "मेरे Desktop पर notes नाम का फ़ोल्डर बनाओ"
+    pankh do --voice --speak
+    pankh live                 the Pankh icon floats above every app; click it and talk
+    pankh doctor
+    pankh languages
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import sys
 from . import __version__, languages
 from .config import VENDORS, Config, ConfigError, load
 
-YES = {"y", "yes", "haan", "han", "ha", "हाँ", "हां", "ho", "hoy", "ji", "avunu", "aam", "ama", "hya"}
 
 
 def _speak(text: str, language: str, cfg: Config, enabled: bool) -> None:
@@ -48,23 +48,45 @@ def _hear(args, cfg: Config) -> tuple[str, str]:
 
 
 def cmd_do(args) -> int:
+    cfg = load(args.config, provider=args.provider, stt=args.stt, language=args.language, max_turns=args.max_turns)
+    task = " ".join(args.task).strip()
+    if not task and not (args.voice or args.voice_file) and sys.stdin.isatty():
+        return interactive(args, cfg)
+    return run_task(args, cfg, task)
+
+
+def interactive(args, cfg: Config) -> int:
+    """Ask for one task after another until the user enters nothing."""
+    print("Pankh: tell me what to do, in any language. Press Enter on an empty line to quit.")
+    while True:
+        try:
+            task = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not task:
+            return 0
+        run_task(args, cfg, task)
+
+
+def run_task(args, cfg: Config, task: str) -> int:
     from .hands.agent import DoAgent, Hooks
     from .llm import get_model
 
-    cfg = load(args.config, provider=args.provider, stt=args.stt, language=args.language, max_turns=args.max_turns)
     language = languages.normalize(cfg.language)
-    task = " ".join(args.task).strip()
     if args.voice or args.voice_file:
         try:
             task, heard = _hear(args, cfg)
+        except ConfigError:
+            raise
         except Exception as exc:
-            print(f"error: could not understand the recording: {exc}", file=sys.stderr)
+            print(f"error: could not understand the recording: {friendly(exc)}", file=sys.stderr)
             return 2
         language = heard or language
         print(f"You said: {task}")
     language = language or languages.guess(task)
     if not task:
-        print('Nothing to do. Example: opendive do "Desktop par hello.py banao"  (or --voice to speak)')
+        print('Nothing to do. Example: pankh do "Desktop par hello.py banao"  (or --voice to speak)')
         return 2
 
     model = get_model(cfg.model_spec(), cfg)
@@ -77,7 +99,7 @@ def cmd_do(args) -> int:
         print(f"\n? {question}", flush=True)
         _speak(question.splitlines()[0], language, cfg, args.speak)
         try:
-            return input("  [y/N] ").strip().lower() in YES
+            return languages.is_yes(input("  [y/N] "))
         except EOFError:
             return False
 
@@ -93,17 +115,56 @@ def cmd_do(args) -> int:
     except KeyboardInterrupt:
         print("\nStopped.")
         return 130
+    except Exception as exc:  # a failed request ends the task with a plain message, not a traceback
+        print(f"error: {friendly(exc)}", file=sys.stderr)
+        return 1
+    if not args.quiet:
+        tokens = f", {outcome.input_tokens:,} tokens in / {outcome.output_tokens:,} out" if outcome.input_tokens else ""
+        print(f"({len(outcome.steps)} steps in {outcome.turns} turns{tokens})")
     if not outcome.done:
         print(outcome.summary)
         return 1
     return 0
 
 
+def friendly(exc: BaseException) -> str:
+    """One plain line for an error, with what to do about the common ones."""
+    from .llm.base import ModelError, scrub
+
+    text = scrub(str(exc)) or type(exc).__name__
+    if isinstance(exc, ModelError):
+        if "HTTP 401" in text or "HTTP 403" in text:
+            return f"the model provider refused the key ({text}). Check the key in your .env file."
+        if "HTTP 404" in text:
+            return f"model not found ({text}). Check the model name after the colon in --provider."
+        if "HTTP 429" in text:
+            return f"rate limit or credit limit reached ({text}). Wait a minute or check your plan."
+    return text
+
+
+def cmd_live(args) -> int:
+    try:
+        from . import overlay
+    except ImportError as exc:  # Python built without tkinter
+        print(f"error: the floating bar needs tkinter ({exc})", file=sys.stderr)
+        return 2
+    from .live import Live
+
+    cfg = load(args.config, provider=args.provider, stt=args.stt, language=args.language, max_turns=args.max_turns)
+    cfg.model_spec()  # a missing key is reported here, before the window opens
+    cwd = args.cwd or os.path.expanduser("~")
+    return overlay.run(lambda post, listen: Live(cfg, post, speak=not args.mute, cwd=cwd, listen=listen))
+
+
 def cmd_doctor(args) -> int:
     from .hands import apps, browser
 
     cfg = load(args.config)
-    print(f"Opendive {__version__}, Python {sys.version.split()[0]}, {sys.platform}\n")
+    from .config import ENV_FILES
+
+    print(f"Pankh {__version__}, Python {sys.version.split()[0]}, {sys.platform}\n")
+    env_files = [str(p.expanduser().resolve()) for p in ENV_FILES if p.expanduser().is_file()]
+    print("Key files read: " + (", ".join(env_files) if env_files else "none (.env in this folder or ~/.config/pankh/.env)") + "\n")
     print("Keys found (names only):")
     found = False
     for name, vendor in VENDORS.items():
@@ -141,9 +202,9 @@ def cmd_languages(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="opendive", description="Speak to your computer in your language; it does the task.")
-    p.add_argument("--version", action="version", version=f"opendive {__version__}")
-    sub = p.add_subparsers(dest="command", required=True)
+    p = argparse.ArgumentParser(prog="pankh", description="Speak to your computer in your language; it does the task.")
+    p.add_argument("--version", action="version", version=f"pankh {__version__}")
+    sub = p.add_subparsers(dest="command")
 
     d = sub.add_parser("do", help="do a task (type it, or speak it with --voice)")
     d.add_argument("task", nargs="*", help='what to do, e.g. "Downloads ke PDF ek folder mein daal do"')
@@ -156,20 +217,36 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--cwd", help="folder commands run in (default: the current folder)")
     d.add_argument("--max-turns", type=int, help="most steps before giving up (default 15)")
     d.add_argument("--quiet", action="store_true", help="hide each step")
-    d.add_argument("--config", help="config file (default ~/.config/opendive/config.toml)")
+    d.add_argument("--config", help="config file (default ~/.config/pankh/config.toml)")
     d.set_defaults(func=cmd_do)
 
-    doc = sub.add_parser("doctor", help="show which keys, model, browser and apps Opendive can use")
+    lv = sub.add_parser("live", help="the Pankh icon floats above every app: click it, speak, it does the task")
+    lv.add_argument("--provider", help="vendor:model, e.g. anthropic:claude-sonnet-5-5")
+    lv.add_argument("--stt", help="speech-to-text, e.g. sarvam:saaras:v4")
+    lv.add_argument("--language", help="your language code (hi, gu, ta, ...) or auto (default)")
+    lv.add_argument("--cwd", help="folder new files go in (default: your home folder)")
+    lv.add_argument("--max-turns", type=int, help="most steps per task (default 15)")
+    lv.add_argument("--mute", action="store_true", help="show replies without speaking them")
+    lv.add_argument("--config", help="config file (default ~/.config/pankh/config.toml)")
+    lv.set_defaults(func=cmd_live)
+
+    doc = sub.add_parser("doctor", help="show which keys, model, browser and apps Pankh can use")
     doc.add_argument("--config")
     doc.set_defaults(func=cmd_doctor)
 
-    lang = sub.add_parser("languages", help="list the languages Opendive understands and speaks")
+    lang = sub.add_parser("languages", help="list the languages Pankh understands and speaks")
     lang.set_defaults(func=cmd_languages)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .config import load_env_files
+
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0].startswith("--") and argv[0] not in ("--version", "-h", "--help"):
+        argv = ["do", *argv]  # plain `pankh` asks what to do
     args = build_parser().parse_args(argv)
+    load_env_files()
     try:
         return int(args.func(args) or 0)
     except (ConfigError, languages.LanguageError) as exc:

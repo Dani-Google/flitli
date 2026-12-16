@@ -1,17 +1,24 @@
 """Settings: one TOML file, environment variables, then command-line flags.
 
-    ~/.config/opendive/config.toml     (OPENDIVE_CONFIG points elsewhere)
+    ~/.config/pankh/config.toml     (PANKH_CONFIG points elsewhere)
 
     provider = "gemini:gemini-3.5-flash"
     stt = "sarvam:saaras:v4"
     language = "hi"
-    data_dir = "~/.opendive"
+    data_dir = "~/.pankh"
 
     [base_urls]
     ollama = "http://192.168.1.20:11434/v1"
 
-API keys are never read from or written to files: each vendor names the
-environment variables its key may be in (VENDORS below)."""
+API keys come from environment variables (each vendor names the variables
+its key may be in, VENDORS below). For convenience they can also sit in a
+`.env` file, read from the current folder and from ~/.config/pankh/.env:
+
+    SARVAM_API_KEY=...
+    CLAUDE_API_KEY=...
+
+Variables already set in the environment win over the file. Pankh never
+writes keys anywhere."""
 
 from __future__ import annotations
 
@@ -27,7 +34,7 @@ from urllib.parse import urlsplit
 class Vendor:
     """How to reach one model provider."""
 
-    kind: str  # adapter in opendive.llm: openai, anthropic, gemini, sarvam, azure, fake
+    kind: str  # adapter in pankh.llm: openai, anthropic, gemini, sarvam, azure, fake
     base_url: str
     key_envs: tuple[str, ...] = ()
     default_model: str = ""
@@ -39,7 +46,7 @@ class Vendor:
 
 VENDORS: dict[str, Vendor] = {
     "sarvam": Vendor("sarvam", "https://api.sarvam.ai", ("SARVAM_API_KEY",), "sarvam-105b"),
-    "anthropic": Vendor("anthropic", "https://api.anthropic.com/v1", ("ANTHROPIC_API_KEY",), "claude-sonnet-5-5"),
+    "anthropic": Vendor("anthropic", "https://api.anthropic.com/v1", ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"), "claude-sonnet-5-5"),
     "gemini": Vendor("gemini", "https://generativelanguage.googleapis.com/v1beta", ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini-3.5-flash"),
     "openai": Vendor("openai", "https://api.openai.com/v1", ("OPENAI_API_KEY",)),
     "azure": Vendor("azure", "", ("AZURE_OPENAI_API_KEY", "AZURE_AI_API_KEY")),
@@ -65,7 +72,7 @@ ALIASES = {"claude": "anthropic", "google": "gemini", "kimi": "moonshot", "grok"
 # Picked when no provider is configured: the first vendor whose key is set.
 AUTO_ORDER = ("sarvam", "anthropic", "gemini")
 
-DEFAULT_PATH = Path.home() / ".config" / "opendive" / "config.toml"
+DEFAULT_PATH = Path.home() / ".config" / "pankh" / "config.toml"
 
 
 class ConfigError(ValueError):
@@ -103,10 +110,10 @@ def check_url(vendor: str, url: str) -> str:
         raise ConfigError(f"the URL for {vendor} must start with https://")
     if parts.username or parts.password:
         raise ConfigError(f"the URL for {vendor} must not contain a user name or password")
-    if parts.scheme == "http" and not is_loopback(parts.hostname) and os.environ.get("OPENDIVE_ALLOW_HTTP") != "1":
+    if parts.scheme == "http" and not is_loopback(parts.hostname) and os.environ.get("PANKH_ALLOW_HTTP") != "1":
         raise ConfigError(
             f"the URL for {vendor} uses http:// to another computer, which would send your key unencrypted; "
-            "use https:// (or set OPENDIVE_ALLOW_HTTP=1 on a network you trust)"
+            "use https:// (or set PANKH_ALLOW_HTTP=1 on a network you trust)"
         )
     return url.rstrip("/")
 
@@ -116,7 +123,7 @@ class Config:
     provider: str = ""
     stt: str = ""
     language: str = ""
-    data_dir: str = str(Path.home() / ".opendive")
+    data_dir: str = str(Path.home() / ".pankh")
     max_turns: int = 15
     base_urls: dict[str, str] = field(default_factory=dict)
 
@@ -141,7 +148,7 @@ class Config:
 
     def base_url(self, vendor: str) -> str:
         vendor = ALIASES.get(vendor, vendor)
-        env = os.environ.get(f"OPENDIVE_{vendor.upper()}_BASE_URL")
+        env = os.environ.get(f"PANKH_{vendor.upper()}_BASE_URL")
         url = env or self.base_urls.get(vendor) or self.vendor(vendor).base_url
         return check_url(vendor, url) if url else ""
 
@@ -170,12 +177,50 @@ class Config:
 
 FIELDS = ("provider", "stt", "language", "data_dir", "max_turns")
 
+ENV_FILES = (Path(".env"), Path.home() / ".config" / "pankh" / ".env")
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """NAME=value lines of a .env file. Blank lines and # comments are
+    skipped; `export ` and matching quotes around the value are removed."""
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.removeprefix("export ").partition("=")
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if name.isidentifier():
+            out[name] = value
+    return out
+
+
+def load_env_files(paths=None) -> list[Path]:
+    """Put .env values into the environment where not already set. Returns
+    the files read."""
+    used = []
+    for path in ENV_FILES if paths is None else paths:
+        path = Path(path).expanduser()
+        if not path.is_file():
+            continue
+        try:
+            values = read_env_file(path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        for name, value in values.items():
+            if value and not os.environ.get(name):
+                os.environ[name] = value
+        used.append(path)
+    return used
+
 
 def load(path: str | Path | None = None, **overrides) -> Config:
-    """Defaults, then the config file, then OPENDIVE_<FIELD> variables, then
+    """Defaults, then the config file, then PANKH_<FIELD> variables, then
     `overrides` (command-line flags; None means not given)."""
     cfg = Config()
-    file = Path(path or os.environ.get("OPENDIVE_CONFIG") or DEFAULT_PATH).expanduser()
+    file = Path(path or os.environ.get("PANKH_CONFIG") or DEFAULT_PATH).expanduser()
     if file.is_file():
         try:
             data = tomllib.loads(file.read_text(encoding="utf-8"))
@@ -192,7 +237,7 @@ def load(path: str | Path | None = None, **overrides) -> Config:
         if unknown:
             raise ConfigError(f"{file}: unknown setting(s) {', '.join(sorted(unknown))}")
     for key in FIELDS:
-        env = os.environ.get(f"OPENDIVE_{key.upper()}")
+        env = os.environ.get(f"PANKH_{key.upper()}")
         if env:
             setattr(cfg, key, env)
     for key, value in overrides.items():
