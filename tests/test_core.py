@@ -1,0 +1,299 @@
+"""Config, languages, model adapters, speech and the CLI. No network: every
+HTTP call goes to an httpx mock transport."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+
+import httpx
+import pytest
+
+from opendive import cli, languages
+from opendive.config import ConfigError, check_url, load, split_spec
+from opendive.llm import ModelError, get_model
+from opendive.llm.base import Message, scrub
+from opendive.voice import audio, tts
+from opendive.voice.stt import SarvamSTT, STTError, make_stt
+
+
+def sse(*events) -> bytes:
+    return "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+
+
+def mock_client(handler) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def collect(model, messages) -> str:
+    async def run():
+        return "".join([chunk async for chunk in model.stream(messages)])
+
+    return asyncio.run(run())
+
+
+MSGS = [Message("system", "be brief"), Message("user", "namaste")]
+
+
+# ------------------------------------------------------------------- config
+def test_split_spec_and_aliases():
+    assert split_spec("openrouter:google/gemini-3.5-flash") == ("openrouter", "google/gemini-3.5-flash")
+    assert split_spec("Kimi:kimi-k2") == ("moonshot", "kimi-k2")
+    assert split_spec("claude:x") == ("anthropic", "x")
+
+
+def test_url_safety(monkeypatch):
+    assert check_url("x", "https://api.example.com/v1/") == "https://api.example.com/v1"
+    assert check_url("ollama", "http://127.0.0.1:11434/v1")
+    for bad in ("http://10.0.0.5/v1", "https://user:pw@api.example.com", "ftp://x", "nonsense"):
+        with pytest.raises(ConfigError):
+            check_url("x", bad)
+    monkeypatch.setenv("OPENDIVE_ALLOW_HTTP", "1")
+    assert check_url("x", "http://10.0.0.5/v1")
+
+
+def test_config_file_env_and_flags(tmp_path, monkeypatch):
+    f = tmp_path / "c.toml"
+    f.write_text('provider = "gemini:a"\nlanguage = "ta"\n[base_urls]\nollama = "http://127.0.0.1:9999/v1"\n', encoding="utf-8")
+    cfg = load(f)
+    assert cfg.provider == "gemini:a" and cfg.language == "ta"
+    assert cfg.base_url("ollama") == "http://127.0.0.1:9999/v1"
+    monkeypatch.setenv("OPENDIVE_PROVIDER", "anthropic:b")
+    assert load(f).provider == "anthropic:b"
+    assert load(f, provider="sarvam:c").provider == "sarvam:c"
+    f.write_text('providr = "x"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="unknown setting"):
+        load(f)
+
+
+def test_model_auto_pick(monkeypatch):
+    with pytest.raises(ConfigError, match="no model chosen"):
+        load().model_spec()
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    assert load().model_spec().startswith("gemini:")
+    monkeypatch.setenv("SARVAM_API_KEY", "s")
+    assert load().model_spec() == "sarvam:sarvam-105b"
+    assert load().stt_spec() == "sarvam:saaras:v4"
+
+
+# ---------------------------------------------------------------- languages
+def test_22_indian_languages_and_codes():
+    assert len(languages.INDIAN) == 22
+    assert languages.normalize("hi-IN") == "hi"
+    assert languages.normalize("od-IN") == "or"
+    assert languages.normalize("Tamil") == "ta"
+    assert languages.normalize("auto") == ""
+    assert languages.to_sarvam("or") == "od-IN" and languages.to_sarvam("kok") == "kok-IN"
+    assert languages.to_sarvam("fr") == "unknown"
+    assert languages.from_sarvam("unknown") == ""
+    with pytest.raises(languages.LanguageError):
+        languages.normalize("123")
+
+
+def test_guess_language_from_script():
+    assert languages.guess("मेरे Desktop पर फ़ोल्डर बनाओ") == "hi"
+    assert languages.guess("என் கோப்புகளை காட்டு") == "ta"
+    assert languages.guess("আমার ফাইল") == "bn"
+    assert languages.guess("Desktop par file banao") == ""
+
+
+# ----------------------------------------------------------- model adapters
+def test_openai_compatible_streams_text_and_usage():
+    seen = {}
+
+    def handler(req):
+        seen["url"] = str(req.url)
+        seen["auth"] = req.headers.get("authorization")
+        seen["body"] = json.loads(req.content)
+        body = sse(
+            {"choices": [{"delta": {"content": "नम"}}]},
+            {"choices": [{"delta": {"content": "स्ते"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
+        )
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    import os
+
+    os.environ["MISTRAL_API_KEY"] = "m-key"
+    try:
+        model = get_model("mistral:mistral-large-latest", load(), client=mock_client(handler))
+        assert collect(model, MSGS) == "नमस्ते"
+    finally:
+        del os.environ["MISTRAL_API_KEY"]
+    assert seen["url"] == "https://api.mistral.ai/v1/chat/completions"
+    assert seen["auth"] == "Bearer m-key"
+    assert seen["body"]["messages"][0] == {"role": "system", "content": "be brief"}
+    assert model.usage.input_tokens == 7 and model.usage.output_tokens == 2
+
+
+def test_anthropic_format(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a-key")
+    seen = {}
+
+    def handler(req):
+        seen["body"] = json.loads(req.content)
+        seen["key"] = req.headers["x-api-key"]
+        return httpx.Response(200, content=sse(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 5}}},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hello"}},
+            {"type": "message_delta", "usage": {"output_tokens": 1}},
+        ))
+
+    model = get_model("claude:claude-sonnet-5-5", load(), client=mock_client(handler))
+    assert collect(model, MSGS + [Message("user", "again")]) == "hello"
+    assert seen["key"] == "a-key"
+    assert seen["body"]["system"] == "be brief"
+    assert seen["body"]["messages"] == [{"role": "user", "content": "namaste\n\nagain"}]
+    assert model.usage.input_tokens == 5 and model.usage.output_tokens == 1
+
+
+def test_gemini_format_skips_thoughts(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-key")
+    seen = {}
+
+    def handler(req):
+        seen["url"] = str(req.url)
+        seen["body"] = json.loads(req.content)
+        return httpx.Response(200, content=sse(
+            {"candidates": [{"content": {"parts": [{"text": "thinking", "thought": True}, {"text": "ok"}]}}]},
+        ))
+
+    model = get_model("gemini:gemini-3.5-flash", load(), client=mock_client(handler))
+    assert collect(model, MSGS) == "ok"
+    assert seen["url"].endswith("/models/gemini-3.5-flash:streamGenerateContent?alt=sse")
+    assert seen["body"]["systemInstruction"]["parts"][0]["text"] == "be brief"
+
+
+def test_sarvam_and_azure_headers(monkeypatch):
+    monkeypatch.setenv("SARVAM_API_KEY", "s-key")
+    s = get_model("sarvam:sarvam-105b", load())
+    assert s.base_url == "https://api.sarvam.ai/v1"
+    assert s.headers()["api-subscription-key"] == "s-key"
+    assert "stream_options" not in s.payload(MSGS, 10) and s.payload(MSGS, 10)["reasoning_effort"] is None
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "az")
+    monkeypatch.setenv("OPENDIVE_AZURE_BASE_URL", "https://me.openai.azure.com/openai/v1")
+    a = get_model("azure:my-deployment", load())
+    assert a.headers() == {"content-type": "application/json", "api-key": "az"}
+
+
+@pytest.mark.parametrize("spec,host", [
+    ("kimi:k2", "api.moonshot.ai"), ("grok:g", "api.x.ai"), ("minimax:m", "api.minimax.io"),
+    ("deepseek:d", "api.deepseek.com"), ("bedrock:b", "bedrock-runtime"), ("openrouter:a/b", "openrouter.ai"),
+    ("ollama:qwen3", "127.0.0.1:11434"), ("groq:l", "api.groq.com"),
+])
+def test_vendor_urls(spec, host):
+    assert host in get_model(spec, load()).base_url
+
+
+def test_errors_are_scrubbed(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-supersecretvalue1234567")
+
+    def handler(req):
+        return httpx.Response(401, json={"error": {"message": "bad key sk-supersecretvalue1234567"}})
+
+    model = get_model("openai:x", load(), client=mock_client(handler))
+    with pytest.raises(ModelError) as err:
+        collect(model, MSGS)
+    assert "supersecret" not in str(err.value) and "HTTP 401" in str(err.value)
+    assert "***" in scrub("token abcdefghijklmnopqrstuvwxyz")
+
+
+def test_missing_key_and_unknown_vendor():
+    with pytest.raises(ModelError, match="ANTHROPIC_API_KEY"):
+        get_model("anthropic:x", load()).headers()
+    with pytest.raises(ConfigError, match="unknown provider"):
+        get_model("nope:x", load())
+
+
+# ------------------------------------------------------------------- speech
+def pcm(seconds: float) -> bytes:
+    return b"\x00\x00" * int(seconds * audio.RATE)
+
+
+def test_sarvam_stt_request_and_language():
+    seen = {}
+
+    def handler(req):
+        seen["url"] = str(req.url)
+        seen["key"] = req.headers["api-subscription-key"]
+        seen["body"] = req.content
+        return httpx.Response(200, json={"transcript": " नमस्ते ", "language_code": "hi-IN"})
+
+    stt = SarvamSTT("s-key", "https://api.sarvam.ai", mode="codemix", client=mock_client(handler))
+    heard = asyncio.run(stt.transcribe(pcm(1)))
+    assert heard.text == "नमस्ते" and heard.language == "hi"
+    assert seen["url"] == "https://api.sarvam.ai/speech-to-text" and seen["key"] == "s-key"
+    assert b"saaras:v4" in seen["body"] and b"codemix" in seen["body"] and b"unknown" in seen["body"]
+
+
+def test_sarvam_stt_limits():
+    with pytest.raises(STTError, match="30 seconds"):
+        asyncio.run(SarvamSTT("k", "https://api.sarvam.ai").transcribe(pcm(31)))
+    with pytest.raises(STTError, match="SARVAM_API_KEY"):
+        asyncio.run(SarvamSTT(None, "https://api.sarvam.ai").transcribe(pcm(1)))
+    with pytest.raises(ConfigError):
+        SarvamSTT("k", "https://api.sarvam.ai", mode="shout")
+
+
+def test_make_stt(monkeypatch):
+    monkeypatch.setenv("SARVAM_API_KEY", "k")
+    assert make_stt("sarvam", load()).name == "sarvam:saaras:v4"
+    assert asyncio.run(make_stt("fake:नमस्ते", load()).transcribe(b"")).language == "hi"
+    with pytest.raises(ConfigError):
+        make_stt("openai", load())
+
+
+def test_tts_request_and_decode():
+    wav = b"RIFF....WAVE"
+
+    def handler(req):
+        body = json.loads(req.content)
+        assert body["language_code"] == "ta-IN" and body["text"] == "சரி"
+        return httpx.Response(200, json={"audios": [base64.b64encode(wav).decode()]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert tts.synthesize("சரி", "ta", "k", "https://api.sarvam.ai", client) == wav
+    assert tts.can_speak("or") and tts.can_speak("") and not tts.can_speak("sat")
+    with pytest.raises(tts.TTSError):
+        tts.synthesize("x", "sat", "k", "https://api.sarvam.ai")
+
+
+def test_audio_helpers(tmp_path):
+    import wave
+
+    path = tmp_path / "a.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\x10\x00\x20\x00" * 800)
+    mono, rate = audio.read_wav(str(path))
+    assert rate == 8000 and len(mono) == 1600
+    assert len(audio.resample(mono, 8000, 16000)) == 3200
+    assert audio.to_wav(mono, 8000).startswith(b"RIFF")
+
+
+# ---------------------------------------------------------------------- CLI
+def test_cli_do_with_fake_model(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("OPENDIVE_FAKE_REPLIES", 'say "शुरू"\n---\ndone "हो गया"')
+    code = cli.main(["do", "--provider", "fake", "--cwd", str(tmp_path), "Desktop पर फ़ाइल बनाओ"])
+    out = capsys.readouterr().out
+    assert code == 0 and "हो गया" in out and "Hindi" in out
+
+
+def test_cli_voice_file(monkeypatch, tmp_path, capsys):
+    wav = tmp_path / "t.wav"
+    wav.write_bytes(audio.to_wav(pcm(0.5)))
+    monkeypatch.setenv("OPENDIVE_FAKE_REPLIES", 'done "ok"')
+    code = cli.main(["do", "--provider", "fake", "--stt", "fake:folder banao", "--voice-file", str(wav)])
+    assert code == 0 and "You said: folder banao" in capsys.readouterr().out
+
+
+def test_cli_errors_and_info(capsys):
+    assert cli.main(["do", "--provider", "fake"]) == 2
+    assert cli.main(["do", "--provider", "nope:x", "hi"]) == 2
+    assert cli.main(["languages"]) == 0
+    out = capsys.readouterr().out
+    assert "Santali" in out and "Tamil *" in out
+    assert cli.main(["doctor"]) == 0

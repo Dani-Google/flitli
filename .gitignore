@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Swift / macOS app
+app/.build/
+app/build/
+*.xcodeproj/xcuserdata/
+.DS_Store
+
+# Rust clients
+clients/target/
+vendor/agent-browser/cli/target/
+
+# Node (agent-browser)
+node_modules/
+
+# Local config and secrets
+.env
+opendive.toml
+*.log

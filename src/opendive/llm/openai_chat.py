@@ -1,0 +1,48 @@
+"""The OpenAI Chat Completions format (POST /chat/completions, streamed).
+
+Most providers speak it: OpenAI, DeepSeek, Mistral, Kimi (Moonshot), MiniMax,
+Grok (xAI), Groq, Together, Fireworks, OpenRouter, Vercel AI Gateway, Amazon
+Bedrock's OpenAI endpoint, and local servers such as Ollama and LM Studio."""
+
+from __future__ import annotations
+
+from typing import AsyncIterator
+
+from .base import HTTPModel, Message, ModelError, sse_events
+
+
+class OpenAIChat(HTTPModel):
+    key_env_hint = "the provider's API key variable"
+
+    def headers(self) -> dict[str, str]:
+        h = {"content-type": "application/json"}
+        if self.api_key:
+            h["authorization"] = f"Bearer {self.api_key}"
+        return h
+
+    def payload(self, messages: list[Message], max_tokens: int) -> dict:
+        return {
+            "model": self.model,
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+
+    async def stream(self, messages: list[Message], max_tokens: int = 1500) -> AsyncIterator[str]:
+        if not self.base_url:
+            raise ModelError(f"no URL for {self.vendor}: set OPENDIVE_{self.vendor.upper()}_BASE_URL")
+        url = f"{self.base_url}/chat/completions"
+        async for event in sse_events(self.http(), url, self.headers(), self.payload(messages, max_tokens)):
+            if "error" in event:
+                err = event["error"]
+                raise ModelError(str(err.get("message", err)) if isinstance(err, dict) else str(err))
+            for choice in event.get("choices") or []:
+                text = (choice.get("delta") or {}).get("content")
+                if text:
+                    yield text
+            usage = event.get("usage")
+            if usage:
+                self.usage.input_tokens = usage.get("prompt_tokens") or 0
+                self.usage.output_tokens = usage.get("completion_tokens") or 0

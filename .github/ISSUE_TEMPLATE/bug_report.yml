@@ -1,0 +1,39 @@
+name: Report a bug
+description: Something does not work as it should.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you asked Opendive to do, and what it did instead.
+      placeholder: 'I said "Downloads ke PDF ek folder mein daal do" and it ...'
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact command (for example `opendive do --voice --provider gemini:...`) and what you said or typed.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: Operating system, Opendive version or commit, model (--provider), speech-to-text (--stt), language.
+      placeholder: Windows 11, commit be9abcd, gemini:gemini-3.5-flash, sarvam:saaras:v4, Hindi
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or error
+      description: Paste the terminal output. Remove API keys and personal paths first.
+      render: text

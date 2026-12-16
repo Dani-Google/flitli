@@ -1,0 +1,207 @@
+"""Settings: one TOML file, environment variables, then command-line flags.
+
+    ~/.config/opendive/config.toml     (OPENDIVE_CONFIG points elsewhere)
+
+    provider = "gemini:gemini-3.5-flash"
+    stt = "sarvam:saaras:v4"
+    language = "hi"
+    data_dir = "~/.opendive"
+
+    [base_urls]
+    ollama = "http://192.168.1.20:11434/v1"
+
+API keys are never read from or written to files: each vendor names the
+environment variables its key may be in (VENDORS below)."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class Vendor:
+    """How to reach one model provider."""
+
+    kind: str  # adapter in opendive.llm: openai, anthropic, gemini, sarvam, azure, fake
+    base_url: str
+    key_envs: tuple[str, ...] = ()
+    default_model: str = ""
+
+    @property
+    def needs_key(self) -> bool:
+        return bool(self.key_envs)
+
+
+VENDORS: dict[str, Vendor] = {
+    "sarvam": Vendor("sarvam", "https://api.sarvam.ai", ("SARVAM_API_KEY",), "sarvam-105b"),
+    "anthropic": Vendor("anthropic", "https://api.anthropic.com/v1", ("ANTHROPIC_API_KEY",), "claude-sonnet-5-5"),
+    "gemini": Vendor("gemini", "https://generativelanguage.googleapis.com/v1beta", ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini-3.5-flash"),
+    "openai": Vendor("openai", "https://api.openai.com/v1", ("OPENAI_API_KEY",)),
+    "azure": Vendor("azure", "", ("AZURE_OPENAI_API_KEY", "AZURE_AI_API_KEY")),
+    "bedrock": Vendor("openai", "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", ("AWS_BEARER_TOKEN_BEDROCK",)),
+    "deepseek": Vendor("openai", "https://api.deepseek.com/v1", ("DEEPSEEK_API_KEY",)),
+    "mistral": Vendor("openai", "https://api.mistral.ai/v1", ("MISTRAL_API_KEY",)),
+    "moonshot": Vendor("openai", "https://api.moonshot.ai/v1", ("MOONSHOT_API_KEY", "KIMI_API_KEY")),
+    "minimax": Vendor("openai", "https://api.minimax.io/v1", ("MINIMAX_API_KEY",)),
+    "xai": Vendor("openai", "https://api.x.ai/v1", ("XAI_API_KEY", "GROK_API_KEY")),
+    "groq": Vendor("openai", "https://api.groq.com/openai/v1", ("GROQ_API_KEY",)),
+    "together": Vendor("openai", "https://api.together.xyz/v1", ("TOGETHER_API_KEY",)),
+    "fireworks": Vendor("openai", "https://api.fireworks.ai/inference/v1", ("FIREWORKS_API_KEY",)),
+    "openrouter": Vendor("openai", "https://openrouter.ai/api/v1", ("OPENROUTER_API_KEY",)),
+    "vercel": Vendor("openai", "https://ai-gateway.vercel.sh/v1", ("AI_GATEWAY_API_KEY",)),
+    "ollama": Vendor("openai", "http://127.0.0.1:11434/v1", (), "qwen3"),
+    "lmstudio": Vendor("openai", "http://127.0.0.1:1234/v1"),
+    "vllm": Vendor("openai", "http://127.0.0.1:8000/v1"),
+    "local": Vendor("openai", "http://127.0.0.1:8000/v1"),
+    "fake": Vendor("fake", ""),
+}
+ALIASES = {"claude": "anthropic", "google": "gemini", "kimi": "moonshot", "grok": "xai", "aws": "bedrock"}
+
+# Picked when no provider is configured: the first vendor whose key is set.
+AUTO_ORDER = ("sarvam", "anthropic", "gemini")
+
+DEFAULT_PATH = Path.home() / ".config" / "opendive" / "config.toml"
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def split_spec(spec: str) -> tuple[str, str]:
+    """"openrouter:google/gemini-3.5-flash" -> ("openrouter", "google/gemini-3.5-flash")."""
+    vendor, _, model = spec.strip().partition(":")
+    vendor = vendor.strip().lower()
+    return ALIASES.get(vendor, vendor), model.strip()
+
+
+def is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    host = host.strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_url(vendor: str, url: str) -> str:
+    """The URL, if it is safe to send keys and data to; else ConfigError.
+    https anywhere, http only to this computer, never credentials in the URL."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        raise ConfigError(f"the URL for {vendor} is not valid") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"the URL for {vendor} must start with https://")
+    if parts.username or parts.password:
+        raise ConfigError(f"the URL for {vendor} must not contain a user name or password")
+    if parts.scheme == "http" and not is_loopback(parts.hostname) and os.environ.get("OPENDIVE_ALLOW_HTTP") != "1":
+        raise ConfigError(
+            f"the URL for {vendor} uses http:// to another computer, which would send your key unencrypted; "
+            "use https:// (or set OPENDIVE_ALLOW_HTTP=1 on a network you trust)"
+        )
+    return url.rstrip("/")
+
+
+@dataclass
+class Config:
+    provider: str = ""
+    stt: str = ""
+    language: str = ""
+    data_dir: str = str(Path.home() / ".opendive")
+    max_turns: int = 15
+    base_urls: dict[str, str] = field(default_factory=dict)
+
+    def vendor(self, name: str) -> Vendor:
+        name = ALIASES.get(name, name)
+        if name not in VENDORS:
+            raise ConfigError(f"unknown provider {name!r}; known: {', '.join(sorted(VENDORS))}")
+        return VENDORS[name]
+
+    def api_key(self, vendor: str) -> str | None:
+        for env in self.vendor(vendor).key_envs:
+            if os.environ.get(env):
+                return os.environ[env]
+        return None
+
+    def key_env(self, vendor: str) -> str | None:
+        """Name of the variable the key was found in (for messages)."""
+        for env in self.vendor(vendor).key_envs:
+            if os.environ.get(env):
+                return env
+        return None
+
+    def base_url(self, vendor: str) -> str:
+        vendor = ALIASES.get(vendor, vendor)
+        env = os.environ.get(f"OPENDIVE_{vendor.upper()}_BASE_URL")
+        url = env or self.base_urls.get(vendor) or self.vendor(vendor).base_url
+        return check_url(vendor, url) if url else ""
+
+    def model_spec(self) -> str:
+        """The configured provider, or the first vendor with a key."""
+        if self.provider:
+            return self.provider
+        for name in AUTO_ORDER:
+            if self.api_key(name):
+                return f"{name}:{VENDORS[name].default_model}"
+        raise ConfigError(
+            "no model chosen: pass --provider (for example gemini:gemini-3.5-flash or ollama:qwen3), "
+            "or set a key such as SARVAM_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY"
+        )
+
+    def stt_spec(self) -> str:
+        """The configured speech-to-text, else Sarvam when its key is set."""
+        if self.stt:
+            return self.stt
+        if self.api_key("sarvam"):
+            return "sarvam:saaras:v4"
+        if self.api_key("openai"):
+            return "openai:gpt-4o-mini-transcribe"
+        raise ConfigError("no speech-to-text: set SARVAM_API_KEY (22 Indian languages) or pass --stt")
+
+
+FIELDS = ("provider", "stt", "language", "data_dir", "max_turns")
+
+
+def load(path: str | Path | None = None, **overrides) -> Config:
+    """Defaults, then the config file, then OPENDIVE_<FIELD> variables, then
+    `overrides` (command-line flags; None means not given)."""
+    cfg = Config()
+    file = Path(path or os.environ.get("OPENDIVE_CONFIG") or DEFAULT_PATH).expanduser()
+    if file.is_file():
+        try:
+            data = tomllib.loads(file.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigError(f"cannot read {file}: {exc}") from None
+        for key in FIELDS:
+            if key in data:
+                setattr(cfg, key, data[key])
+        urls = data.get("base_urls", {})
+        if not isinstance(urls, dict):
+            raise ConfigError(f"{file}: base_urls must be a table")
+        cfg.base_urls = {ALIASES.get(k, k): str(v) for k, v in urls.items()}
+        unknown = set(data) - set(FIELDS) - {"base_urls"}
+        if unknown:
+            raise ConfigError(f"{file}: unknown setting(s) {', '.join(sorted(unknown))}")
+    for key in FIELDS:
+        env = os.environ.get(f"OPENDIVE_{key.upper()}")
+        if env:
+            setattr(cfg, key, env)
+    for key, value in overrides.items():
+        if value is not None:
+            setattr(cfg, key, value)
+    try:
+        cfg.max_turns = int(cfg.max_turns)
+    except (TypeError, ValueError):
+        raise ConfigError("max_turns must be a whole number") from None
+    if cfg.max_turns < 1:
+        raise ConfigError("max_turns must be at least 1")
+    return cfg

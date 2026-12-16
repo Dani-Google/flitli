@@ -1,0 +1,128 @@
+"""Languages Opendive understands, and the codes each service uses for them.
+
+Codes inside Opendive are ISO 639 codes ("hi", "ta", "kok"). Sarvam uses
+BCP-47 codes with the region ("hi-IN"), and writes Odia as "od-IN"."""
+
+from __future__ import annotations
+
+# The 22 languages of the Eighth Schedule of the Constitution of India.
+INDIAN: dict[str, str] = {
+    "as": "Assamese",
+    "bn": "Bengali",
+    "brx": "Bodo",
+    "doi": "Dogri",
+    "gu": "Gujarati",
+    "hi": "Hindi",
+    "kn": "Kannada",
+    "ks": "Kashmiri",
+    "kok": "Konkani",
+    "mai": "Maithili",
+    "ml": "Malayalam",
+    "mni": "Manipuri",
+    "mr": "Marathi",
+    "ne": "Nepali",
+    "or": "Odia",
+    "pa": "Punjabi",
+    "sa": "Sanskrit",
+    "sat": "Santali",
+    "sd": "Sindhi",
+    "ta": "Tamil",
+    "te": "Telugu",
+    "ur": "Urdu",
+}
+
+OTHER: dict[str, str] = {
+    "en": "English",
+    "ar": "Arabic",
+    "de": "German",
+    "es": "Spanish",
+    "fr": "French",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "zh": "Chinese",
+}
+
+ALL: dict[str, str] = {**INDIAN, **OTHER}
+
+AUTO = {"", "auto", "detect", "unknown"}
+
+
+class LanguageError(ValueError):
+    pass
+
+
+def normalize(code: str | None) -> str:
+    """"hi", "HI", "hi-IN", "hi_IN" -> "hi"; "od-IN" -> "or"; "", "auto" -> "".
+    Language names work too: "Tamil" -> "ta"."""
+    raw = (code or "").strip().lower().replace("_", "-")
+    if raw in AUTO:
+        return ""
+    for iso, name in ALL.items():
+        if raw == name.lower():
+            return iso
+    base = raw.split("-")[0]
+    if base == "od":
+        base = "or"
+    if not base.isalpha() or not 2 <= len(base) <= 3:
+        raise LanguageError(f"unknown language {code!r}: use a code such as hi, ta, bn, en, or auto")
+    return base
+
+
+def name(code: str | None) -> str:
+    iso = normalize(code)
+    return ALL.get(iso, iso)
+
+
+def is_indian(code: str | None) -> bool:
+    return normalize(code) in INDIAN
+
+
+def to_sarvam(code: str | None) -> str:
+    """ISO code -> Sarvam code. Unknown or empty -> "unknown" (Sarvam detects it)."""
+    iso = normalize(code)
+    if iso == "or":
+        return "od-IN"
+    if iso in INDIAN or iso == "en":
+        return f"{iso}-IN"
+    return "unknown"
+
+
+def from_sarvam(code: str | None) -> str:
+    """Sarvam code -> ISO code; "unknown" or None -> ""."""
+    try:
+        return normalize(code)
+    except LanguageError:
+        return ""
+
+
+# Unicode blocks of Indian scripts. Devanagari is shared by Hindi, Marathi,
+# Nepali, Konkani, Maithili, Sanskrit, Bodo and Dogri: it maps to Hindi.
+_SCRIPTS: tuple[tuple[int, int, str], ...] = (
+    (0x0900, 0x097F, "hi"),
+    (0x0980, 0x09FF, "bn"),
+    (0x0A00, 0x0A7F, "pa"),
+    (0x0A80, 0x0AFF, "gu"),
+    (0x0B00, 0x0B7F, "or"),
+    (0x0B80, 0x0BFF, "ta"),
+    (0x0C00, 0x0C7F, "te"),
+    (0x0C80, 0x0CFF, "kn"),
+    (0x0D00, 0x0D7F, "ml"),
+    (0x0600, 0x06FF, "ur"),
+    (0xABC0, 0xABFF, "mni"),
+    (0x1C50, 0x1C7F, "sat"),
+)
+
+
+def guess(text: str) -> str:
+    """The language of typed text, from the script most of its letters use.
+    Latin script returns "" (English and romanized Hindi look the same)."""
+    votes: dict[str, int] = {}
+    for ch in text:
+        point = ord(ch)
+        for low, high, iso in _SCRIPTS:
+            if low <= point <= high:
+                votes[iso] = votes.get(iso, 0) + 1
+                break
+    return max(votes, key=votes.__getitem__) if votes else ""
