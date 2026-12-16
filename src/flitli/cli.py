@@ -3,6 +3,7 @@
     flitli do "मेरे Desktop पर notes नाम का फ़ोल्डर बनाओ"
     flitli do --voice --speak
     flitli live                 the Flitli icon floats above every app; click it and talk
+    flitli search "*.pdf"
     flitli doctor
     flitli languages
 """
@@ -173,6 +174,33 @@ def cmd_live(args) -> int:
                                                  screen=not args.no_screen))
 
 
+def cmd_search(args) -> int:
+    from .hands.filetree import FileTree
+
+    pattern = args.pattern.strip()
+    if not pattern:
+        print("error: enter a non-empty search pattern", file=sys.stderr)
+        return 2
+    if args.limit < 1:
+        print("error: --limit must be at least 1", file=sys.stderr)
+        return 2
+
+    tree = FileTree(load(args.config).data_dir)
+    try:
+        if args.refresh:
+            tree.load(refresh=True)
+        matches = tree.search(pattern, limit=args.limit)
+    except OSError as exc:
+        print(f"error: could not access the local index: {exc}", file=sys.stderr)
+        return 1
+
+    for path in matches:
+        print(path)
+    if not matches:
+        print("No matches found in the local index.")
+    return 0
+
+
 def cmd_doctor(args) -> int:
     from .hands import apps, browser
 
@@ -261,6 +289,13 @@ def build_parser() -> argparse.ArgumentParser:
     lv.add_argument("--demo", action="store_true", help="show the pointer on a scripted tour: no model, no keys, nothing is clicked or typed")
     lv.add_argument("--config", help="config file (default ~/.config/flitli/config.toml)")
     lv.set_defaults(func=cmd_live)
+
+    search = sub.add_parser("search", help="find local files and folders offline by name")
+    search.add_argument("pattern", help='words or a quoted wildcard pattern such as "*.pdf"')
+    search.add_argument("--limit", type=int, default=30, help="maximum results (default 30)")
+    search.add_argument("--refresh", action="store_true", help="rebuild the index before searching")
+    search.add_argument("--config", help="config file (default ~/.config/flitli/config.toml)")
+    search.set_defaults(func=cmd_search)
 
     doc = sub.add_parser("doctor", help="show which keys, model, browser and apps Flitli can use")
     doc.add_argument("--config")

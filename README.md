@@ -86,6 +86,27 @@ To let it use websites, install [agent-browser](https://github.com/vercel-labs/a
 
 No key yet? `flitli do --provider fake "hi"` runs a scripted demo with no network.
 
+## Search local files offline
+
+Search file and folder names without a model, API key or internet connection.
+
+```sh
+flitli search "resume"
+flitli search "*.pdf"
+flitli search "invoice" --limit 5
+flitli search "project" --refresh
+```
+
+Matching ignores case. All words must occur in the same name. Quote wildcards
+so your shell passes them to Flitli. Folder paths end with a separator.
+The default limit is 30 results. Use a positive integer to change it.
+
+The first search builds the local index in the configured data directory.
+It covers common home folders such as Documents and Downloads, falling back
+to the home directory if none exist. It skips some folders and has depth
+and size limits. The index refreshes after an hour. Use `--refresh` to see
+recent changes immediately. Searches check names only, never file contents.
+
 ## How it works
 
 ```mermaid
@@ -163,7 +184,7 @@ Nothing else: no telemetry, and no screenshots unless a step needs the screen ag
 
 ```
 src/flitli/
-  cli.py          the flitli command: do, doctor, languages
+  cli.py          the flitli command: do, live, search, doctor, languages
   config.py       settings, providers and their keys
   languages.py    22 Indian languages and their codes
   llm/            one small adapter per API format (OpenAI-style, Claude, Gemini, Sarvam, Azure)
