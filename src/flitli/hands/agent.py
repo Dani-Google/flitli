@@ -132,6 +132,23 @@ def split_args(rest: str) -> list[str]:
         return rest.split()
 
 
+def _app_needs_confirmation(app_name: str, args: list[str], raw_arg: str) -> str | None:
+    """Confirm risky shell patterns or file-downloading app invocations before running."""
+    why = shell.needs_confirmation(raw_arg)
+    if why:
+        return why
+    low = app_name.lower()
+    if low == "curl" and any(
+        a in ("-o", "--output", "-O", "--remote-name", "-T", "--upload-file")
+        or a.startswith(("-o", "--output=", "--upload-file="))
+        for a in args
+    ):
+        return "downloads or overwrites a file"
+    if low in ("yt-dlp", "ytdlp") and not ({"-s", "--simulate", "-j", "--dump-json", "-F", "--list-formats"} & set(args)):
+        return "downloads media files from a URL"
+    return None
+
+
 @dataclass
 class Hooks:
     confirm: Callable[[str], bool]  # question -> the user's yes
@@ -253,6 +270,9 @@ class DoAgent:
             parts = split_args(arg)
             if not parts:
                 return "app needs a name, e.g. app libreoffice --headless --convert-to pdf file.docx"
+            why = _app_needs_confirmation(parts[0], parts[1:], arg)
+            if why and not self.hooks.confirm(f"This app command {why}:\n  app {arg}\nRun it?"):
+                return "the user said no; do not run it. Find another way or ask what they want."
             return apps.run(parts[0], parts[1:], cwd=self.cwd).text()
         if verb == "browser":
             args = split_args(arg)
