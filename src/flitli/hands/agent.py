@@ -209,6 +209,7 @@ Rules:
   {'Start-Process' if shell.shell_name() == 'PowerShell' else 'nohup ... &'}. A run that waits more than {int(shell.TIMEOUT_S)} s is stopped.
 - Up to {MAX_ACTIONS_PER_TURN} actions a turn; you see all their results next turn. When one fails, read the error and fix it.
 - Never guess a result you did not see. Never print passwords or keys.
+- Never enter passwords, OTPs, or payment details into forms; if a site needs login, use ask or say so the user can sign in themselves.
 - When the task is done, write done. When it cannot be done, write done and say why.
 
 Apps with a CLI on this computer:
@@ -221,13 +222,17 @@ The user's folders (find and tree search these):
 
 class DoAgent:
     def __init__(self, provider, hooks: Hooks, data_dir: str, language: str = "", cwd: str | None = None,
-                 max_turns: int = MAX_TURNS, tree: FileTree | None = None):
+                 max_turns: int = MAX_TURNS, tree: FileTree | None = None,
+                 browser_profile: bool = False, browser_cdp: str = ""):
         self.provider = provider
         self.hooks = hooks
         self.language = language
         self.cwd = cwd or str(Path.home())
         self.max_turns = max_turns
         self.tree = tree or FileTree(data_dir)
+        self.browser_profile = browser_profile
+        self.browser_cdp = browser_cdp
+        self._browser_approved: bool | None = None
         self.found_apps = apps.installed()
         self.has_browser = browser.available()
 
@@ -251,9 +256,15 @@ class DoAgent:
             return apps.run(parts[0], parts[1:], cwd=self.cwd).text()
         if verb == "browser":
             args = split_args(arg)
+            if (self.browser_profile or self.browser_cdp) and self._browser_approved is None:
+                self._browser_approved = self.hooks.confirm(browser.PROFILE_WARNING)
+            if (self.browser_profile or self.browser_cdp) and not self._browser_approved:
+                return "the user said no; do not attach to their signed-in browser."
+            if browser.contains_secret(args):
+                return "refused: never enter API keys or secrets into a web form; ask the user to sign in themselves."
             if args and args[0] == "eval" and not self.hooks.confirm(f"Run this script in the web page?\n  {arg}"):
                 return "the user said no."
-            return browser.run(args).text()
+            return browser.run(args, auto_connect=self.browser_profile, cdp=self.browser_cdp).text()
         if verb == "find":
             hits = self.tree.find(arg)
             return "\n".join(hits) if hits else f"nothing named like {arg!r} in the index"

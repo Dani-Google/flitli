@@ -13,12 +13,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..llm.base import scrub
 from .shell import ShellResult, clip
 
 INSTALL_HINT = "npm install -g agent-browser && agent-browser install"
 # Subcommands that only read. Everything else may change a page.
 READ_ONLY = {"snapshot", "get", "screenshot", "title", "url", "find", "is", "wait", "tab", "tabs"}
 SESSION = "flitli"
+PROFILE_SESSION = "flitli-profile"
+PROFILE_WARNING = (
+    "Attach to your signed-in Chrome browser? The AI model will see text from the pages "
+    "you open here (including signed-in accounts). Flitli never enters passwords; sign in yourself if asked."
+)
 
 
 def find_binary() -> str | None:
@@ -40,14 +46,42 @@ def available() -> bool:
     return find_binary() is not None
 
 
-def run(args: list[str], timeout_s: float = 90.0) -> ShellResult:
+def contains_secret(args: list[str]) -> bool:
+    """True when `fill`/`type` arguments appear to contain an environment key or token."""
+    if not args or args[0].lower() not in {"fill", "type"}:
+        return False
+    return any(scrub(arg) != arg for arg in args[1:])
+
+
+def build_argv(
+    binary: str,
+    args: list[str],
+    *,
+    auto_connect: bool = False,
+    cdp: str = "",
+) -> list[str]:
+    """Assemble agent-browser CLI arguments, isolating default sessions from opt-in profile connections."""
+    if cdp:
+        return [binary, "--session", PROFILE_SESSION, "--cdp", cdp, *args]
+    if auto_connect:
+        return [binary, "--session", PROFILE_SESSION, "--auto-connect", *args]
+    return [binary, "--session", SESSION, *args]
+
+
+def run(
+    args: list[str],
+    timeout_s: float = 90.0,
+    *,
+    auto_connect: bool = False,
+    cdp: str = "",
+) -> ShellResult:
     line = "browser " + " ".join(args)
     binary = find_binary()
     if binary is None:
         return ShellResult(line, 127, f"agent-browser is not installed. Install it with: {INSTALL_HINT}")
     if not args:
         return ShellResult(line, 2, "browser needs a subcommand, e.g. browser open example.com")
-    argv = [binary, "--session", SESSION, *args]
+    argv = build_argv(binary, args, auto_connect=auto_connect, cdp=cdp)
     try:
         proc = subprocess.run(
             argv, capture_output=True, text=True, encoding="utf-8", errors="replace",

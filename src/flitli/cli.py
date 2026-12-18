@@ -115,8 +115,11 @@ def run_task(args, cfg: Config, task: str) -> int:
         from .screen.setup import make_gui
 
         gui = make_gui(cfg, language, confirm, log=log)
+    browser_profile = bool(getattr(args, "browser_profile", False)) or os.environ.get("FLITLI_BROWSER_PROFILE", "") == "1"
+    browser_cdp = (getattr(args, "browser_cdp", None) or os.environ.get("FLITLI_BROWSER_CDP", "") or "").strip()
     agent = DoAgent(model, Hooks(confirm=confirm, say=say, log=log, gui=gui), cfg.data_dir, language=language,
-                    cwd=args.cwd or os.getcwd(), max_turns=cfg.max_turns)
+                    cwd=args.cwd or os.getcwd(), max_turns=cfg.max_turns,
+                    browser_profile=browser_profile, browser_cdp=browser_cdp)
     print(f"Model: {model.name}" + (f"  |  Language: {languages.name(language)}" if language else ""), flush=True)
     try:
         outcome = asyncio.run(agent.run(task))
@@ -350,6 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--speak", action="store_true", help="say replies aloud with the voice layer")
     d.add_argument("--screen", help="model that looks at the screen for gui steps, e.g. anthropic:claude-sonnet-5-5")
     d.add_argument("--no-screen", action="store_true", help="never use the mouse and keyboard; commands and browser only")
+    d.add_argument("--browser-profile", action="store_true", help="attach to your running signed-in Chrome (--auto-connect) after asking permission")
+    d.add_argument("--browser-cdp", help="attach to a Chrome DevTools port or URL (--cdp) after asking permission")
     d.add_argument("--cwd", help="folder commands run in (default: the current folder)")
     d.add_argument("--max-turns", type=int, help="most steps before giving up (default 15)")
     d.add_argument("--quiet", action="store_true", help="hide each step")

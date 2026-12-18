@@ -377,6 +377,40 @@ def test_browser_missing_says_how_to_install(monkeypatch):
     assert res.code == 127 and "npm install -g agent-browser" in res.output
 
 
+def test_browser_profile_flags_and_consent(tmp_path, monkeypatch):
+    from flitli.hands import browser
+
+    assert browser.build_argv("ab", ["open", "x"]) == ["ab", "--session", "flitli", "open", "x"]
+    assert browser.build_argv("ab", ["open", "x"], auto_connect=True) == [
+        "ab", "--session", "flitli-profile", "--auto-connect", "open", "x",
+    ]
+    assert browser.build_argv("ab", ["open", "x"], cdp="9222") == [
+        "ab", "--session", "flitli-profile", "--cdp", "9222", "open", "x",
+    ]
+
+    called = []
+    monkeypatch.setattr(browser, "run", lambda args, **kw: called.append((args, kw)) or type("R", (), {"text": lambda self: "ok"})())
+
+    # Declining opt-in consent prevents browser execution.
+    agent_no, _, _, asked_no = _agent(tmp_path, ['browser open https://mail.example', 'done "ok"'], confirm=False)
+    agent_no.browser_profile = True
+    out_no = asyncio.run(agent_no.run("check mail"))
+    assert out_no.done and called == []
+    assert len(asked_no) == 1 and "signed-in" in asked_no[0] and "passwords" in asked_no[0]
+
+    # Accepting consent runs browser with auto_connect=True once, and blocks secrets in fill.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value-1234")
+    agent_yes, _, _, asked_yes = _agent(
+        tmp_path,
+        ['browser open https://mail.example', 'browser fill @e1 sk-secret-value-1234', 'done "ok"'],
+        confirm=True,
+    )
+    agent_yes.browser_profile = True
+    out_yes = asyncio.run(agent_yes.run("check mail"))
+    assert out_yes.done and len(asked_yes) == 1
+    assert called == [(["open", "https://mail.example"], {"auto_connect": True, "cdp": ""})]
+
+
 def test_app_catalog_lookup():
     from flitli.hands import apps
 
