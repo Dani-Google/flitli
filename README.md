@@ -105,7 +105,28 @@ The first search builds the local index in the configured data directory.
 It covers common home folders such as Documents and Downloads, falling back
 to the home directory if none exist. It skips some folders and has depth
 and size limits. The index refreshes after an hour. Use `--refresh` to see
-recent changes immediately. Searches check names only, never file contents.
+recent changes immediately. Searches never read file contents.
+
+### File type, size and local modification date
+
+```sh
+flitli search --type pdf --modified last-week
+flitli search --type image --modified yesterday
+flitli search "invoice" --min-bytes 1024 --limit 5
+flitli search --type pdf --watch
+```
+
+The agent understands `find "photos from yesterday"` and `find "PDFs from last week"`.
+Last week means the previous Monday through Sunday in local time. Types use
+file extensions. Filters return regular files. In agent queries, use `from`
+before a date. For example, `meeting today` matches both words in the name,
+while `meeting from today` filters by modification date.
+
+Plain name and wildcard searches reuse the cached index until `--refresh`
+or hourly expiry. Refreshes and metadata filters reuse unchanged directory
+listings and check file size, extension and modification time locally.
+
+`--watch` polls every 30 seconds until Ctrl+C and prints changed result lists.
 
 ## How it works
 
@@ -128,7 +149,7 @@ The model writes one action per line (`run`, `app`, `browser`, `find`, `tree`, `
 3. **The browser** through [agent-browser](https://github.com/vercel-labs/agent-browser): the page comes back as text with a reference for each element, so the model clicks `@e3` instead of reading a screenshot.
 4. **The screen**, only for what none of the above can reach. Flitli reads the front window's buttons and fields from Windows UI Automation (about 50 ms) and the model answers "click #12", so most steps need no screenshot; a picture is sent only when the list is not enough. Plain commands such as "scroll down" or "ctrl s dabao" run at once with no model call. Flitli also watches the screen live (several frames a second, compared in a few milliseconds), shows the model the newest frame once the screen settles, and runs each step the moment the model has written it, even mid-answer. The butterfly flies to each spot first; risky steps ask you; moving the mouse or pressing Esc twice stops it.
 
-**It knows your folders.** An index of your Desktop, Documents, Downloads and other common folders is saved in `~/.flitli/filetree.json` and refreshed every hour, so "my resume" is one lookup. The index stays on your computer; only matching paths go to the model.
+**It knows your folders.** An index of your Desktop, Documents, Downloads and other common folders is saved in `~/.flitli/filetree.json` with file sizes, types and modification times, and updated incrementally when folders change or after an hour, so "my resume" or "photos from yesterday" is one lookup. The index stays on your computer; only matching paths go to the model.
 
 **It keeps going when the network does not.** Rate limits, overloaded servers and dropped connections are retried up to three times. Long tasks keep the latest results whole and shorten older ones, and a model that keeps repeating the same steps is stopped. Each task ends with the number of steps and tokens used.
 

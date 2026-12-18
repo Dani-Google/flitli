@@ -7,9 +7,12 @@ import asyncio
 import json
 import sys
 
+from datetime import date, datetime, time as dt_time, timedelta
+
 import pytest
 
-from flitli.hands.agent import DoAgent, Hooks, parse, unquote
+from flitli.hands import filetree as ft
+from flitli.hands.agent import Action, DoAgent, Hooks, parse, unquote
 from flitli.hands.filetree import FileTree, build
 from flitli.hands.shell import needs_confirmation, run
 
@@ -128,6 +131,182 @@ def test_filetree_skipped_entries_do_not_count(tmp_path):
     data = build([tmp_path], max_entries=2)
     assert data["folders"][str(tmp_path)] == {"dirs": [], "files": ["visible.txt"]}
     assert data["truncated"] is False
+
+
+def _dated(path, day):
+    path.write_bytes(b"demo")
+    stamp = datetime.combine(day, dt_time(12)).timestamp()
+    import os
+
+    os.utime(path, (stamp, stamp))
+    return str(path)
+
+
+def _tick(folder):
+    import os
+
+    t = folder.stat().st_mtime + 3
+    os.utime(folder, (t, t))
+
+
+def test_filetree_find_date_and_type_filters(tmp_path):
+    root = tmp_path / "Documents"
+    root.mkdir()
+    tree = FileTree(tmp_path / "data", [root])
+    yesterday = date.today() - timedelta(days=1)
+    photo = _dated(root / "trip.JPG", yesterday)
+    _dated(root / "trip.txt", yesterday)
+    _dated(root / "today.jpg", date.today())
+    assert tree.find("photos from yesterday") == [photo]
+    assert tree.find("photo from yesterday") == [photo]
+
+    monday = date.today() - timedelta(days=date.today().weekday())
+    first = _dated(root / "a.PDF", monday - timedelta(days=7))
+    last = _dated(root / "b.pdf", monday - timedelta(days=1))
+    _dated(root / "c.pdf", monday)
+    _dated(root / "d.pdf", monday - timedelta(days=8))
+    assert tree.find("PDFs from last week") == [first, last]
+    assert ft._date_bounds("last-week", date(2026, 1, 1)) == (date(2025, 12, 22), date(2025, 12, 29))
+
+
+def test_plain_find_reuses_cache_until_stale(tmp_path, monkeypatch):
+    root = tmp_path / "Documents"
+    root.mkdir()
+    path = root / "notes.txt"
+    path.touch()
+    tree = FileTree(tmp_path / "data", [root])
+    tree.load()
+    sync = tree.sync
+    calls = []
+
+    def count_sync():
+        calls.append(1)
+        return sync()
+
+    monkeypatch.setattr(tree, "sync", count_sync)
+    assert tree.find("notes") == [str(path)]
+    assert tree.find("*.txt") == [str(path)]
+    assert not calls
+    tree.data["built"] = 0
+    assert tree.find("notes") == [str(path)]
+    assert len(calls) == 1
+    assert tree.find("*", kind="txt") == [str(path)]
+    assert len(calls) == 2
+
+
+def test_find_date_suffix_requires_from(tmp_path):
+    root = tmp_path / "Documents"
+    root.mkdir()
+    literal = root / "meeting today.txt"
+    literal.touch()
+    (root / "meeting.txt").touch()
+    tree = FileTree(tmp_path / "data", [root])
+    assert tree.find("meeting today") == [str(literal)]
+    assert ft.parse_find_query("meeting from today") == ("meeting", "", "today")
+    assert ft.parse_find_query("meeting last week") == ("meeting last week", "", "")
+
+
+def test_filetree_incremental_sync_and_edits(tmp_path, monkeypatch):
+    root = tmp_path / "Documents"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    tree = FileTree(tmp_path / "data", [root])
+    path = root / "Notes.txt"
+    path.write_bytes(b"a")
+    tree.load()
+    assert tree.find("notes") == [str(path)]
+
+    # In-place file edit does not require rescanning an unchanged directory.
+    path.write_bytes(b"edited")
+    scanned = []
+    real_scan = ft._scan_dir
+
+    def spy_scan(folder, remaining=None):
+        scanned.append(folder)
+        return real_scan(folder, remaining)
+
+    monkeypatch.setattr(ft, "_scan_dir", spy_scan)
+    assert tree.find("*", min_bytes=5) == [str(path)]
+    assert scanned == []
+    saved = json.loads(tree.path.read_text(encoding="utf-8"))
+    assert saved["meta"][str(root)][path.name] == {
+        "size": 6,
+        "type": "txt",
+        "modified_ns": path.stat().st_mtime_ns,
+    }
+
+    # Subfolder addition, rename and deletion only rescan the affected folder.
+    a = sub / "a.pdf"
+    a.touch()
+    _tick(sub)
+    assert tree.find("*.pdf", refresh=True) == [str(a)]
+    assert scanned == [sub]
+    b = a.rename(sub / "b.pdf")
+    _tick(sub)
+    assert tree.find("*.pdf", refresh=True) == [str(b)]
+    b.unlink()
+    sub.rmdir()
+    _tick(root)
+    assert tree.find("*.pdf", refresh=True) == []
+    assert str(sub) not in tree.data["folders"]
+    assert str(sub) not in tree.data["stamps"]
+
+
+def test_filetree_recovers_corrupt_cache_and_entry_error(tmp_path, monkeypatch):
+    root = tmp_path / "Documents"
+    root.mkdir()
+    (root / "ok.txt").write_bytes(b"ok")
+    tree = FileTree(tmp_path / "data", [root])
+    tree.path.parent.mkdir()
+    tree.path.write_text("{", encoding="utf-8")
+
+    real_scandir = ft.os.scandir
+
+    class BadEntry:
+        name = "bad_link"
+
+        def is_dir(self, follow_symlinks=False):
+            raise OSError("access denied")
+
+    class WrappedScandir:
+        def __init__(self, path):
+            self._inner = real_scandir(path)
+
+        def __enter__(self):
+            entries = list(self._inner.__enter__())
+            return iter([BadEntry(), *entries])
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(ft.os, "scandir", WrappedScandir)
+    assert tree.find("ok") == [str(root / "ok.txt")]
+
+
+def test_filetree_truncation_recovers_and_multi_root(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "a.pdf").touch()
+    (second / "b.pdf").touch()
+    data = build([first, second], max_entries=1)
+    assert data["truncated"] is True
+    assert str(second) not in data["folders"]
+
+    tree = FileTree(tmp_path / "data", [first, second])
+    partial = tree.sync(max_entries=1)
+    assert partial["truncated"] is True
+    assert len(tree.find("*.pdf", refresh=True)) == 2
+
+
+def test_agent_find_date_and_type(tmp_path):
+    root = tmp_path / "Documents"
+    root.mkdir()
+    tree = FileTree(tmp_path / "data", [root])
+    path = _dated(root / "holiday.jpeg", date.today() - timedelta(days=1))
+    agent = DoAgent(None, Hooks(confirm=lambda _: False, say=lambda _: None),
+                    str(tree.path.parent), language="en", cwd=str(root), tree=tree)
+    assert agent.execute(Action("find", "photos from yesterday", "")) == path
 
 
 # ------------------------------------------------------------- agent loop

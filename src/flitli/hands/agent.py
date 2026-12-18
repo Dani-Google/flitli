@@ -193,7 +193,7 @@ Write actions, one per line, and nothing else. Use the first one that can do the
                            browser open URL | browser snapshot -i | browser click @e1 | browser fill @e2 "text"
                            | browser press Enter | browser get url | browser get text @e3 | browser close
                            After open or click, take a new snapshot before using refs again.
-  find "words or *.ext"    search the user's folders (index below) by name.
+  find "words or *.ext"    search by name, or use "photos from yesterday" or "PDFs from last week".
   tree "folder"            list a folder from the index.
   gui "goal"               {GUI_ON if has_screen else GUI_OFF}
   ask "question"           a yes/no question to the user. Ask BEFORE anything that sends, posts, buys, pays,
@@ -255,7 +255,7 @@ class DoAgent:
                 return "the user said no."
             return browser.run(args).text()
         if verb == "find":
-            hits = self.tree.search(arg)
+            hits = self.tree.find(arg)
             return "\n".join(hits) if hits else f"nothing named like {arg!r} in the index"
         if verb == "tree":
             return self.tree.listing(arg or str(Path.home()))
@@ -332,4 +332,3 @@ class DoAgent:
             messages.append(Message("user", "Results:\n\n" + "\n\n".join(results)))
         out.summary = "Stopped: the turn limit was reached before the task was done."
         return out
-

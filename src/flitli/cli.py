@@ -176,21 +176,55 @@ def cmd_live(args) -> int:
 
 
 def cmd_search(args) -> int:
-    from .hands.filetree import FileTree
+    from .hands.filetree import FileTree, parse_find_query
 
-    pattern = args.pattern.strip()
+    if args.pattern is None and not (args.type or args.modified or args.min_bytes):
+        print("error: enter a pattern or metadata filter", file=sys.stderr)
+        return 2
+    pattern = args.pattern.strip() if args.pattern is not None else "*"
     if not pattern:
         print("error: enter a non-empty search pattern", file=sys.stderr)
         return 2
     if args.limit < 1:
         print("error: --limit must be at least 1", file=sys.stderr)
         return 2
+    if args.min_bytes < 0:
+        print("error: --min-bytes cannot be negative", file=sys.stderr)
+        return 2
 
+    _, parsed_kind, parsed_modified = parse_find_query(pattern, kind=args.type, modified=args.modified)
+    has_filters = bool(parsed_kind or parsed_modified or args.min_bytes)
     tree = FileTree(load(args.config).data_dir)
     try:
-        if args.refresh:
-            tree.load(refresh=True)
-        matches = tree.search(pattern, limit=args.limit)
+        if args.watch:
+            def show(hits: list[str]) -> None:
+                print("\n".join(hits) if hits else "No matches found in the local index.", flush=True)
+
+            try:
+                tree.watch(
+                    pattern,
+                    limit=args.limit,
+                    kind=args.type,
+                    modified=args.modified,
+                    min_bytes=args.min_bytes,
+                    on_change=show,
+                )
+            except KeyboardInterrupt:
+                return 0
+            return 0
+        if has_filters:
+            matches = tree.find(
+                pattern,
+                limit=args.limit,
+                kind=args.type,
+                modified=args.modified,
+                min_bytes=args.min_bytes,
+                refresh=True,
+            )
+        else:
+            if args.refresh:
+                tree.sync()
+            matches = tree.search(pattern, limit=args.limit)
     except OSError as exc:
         print(f"error: could not access the local index: {exc}", file=sys.stderr)
         return 1
@@ -296,9 +330,13 @@ def build_parser() -> argparse.ArgumentParser:
     lv.set_defaults(func=cmd_live)
 
     search = sub.add_parser("search", help="find local files and folders offline by name")
-    search.add_argument("pattern", help='words or a quoted wildcard pattern such as "*.pdf"')
+    search.add_argument("pattern", nargs="?", help='words or a quoted wildcard pattern such as "*.pdf"')
+    search.add_argument("--type", default="", help="file extension or group, e.g. pdf or image")
+    search.add_argument("--modified", choices=("today", "yesterday", "last-week"), default="")
+    search.add_argument("--min-bytes", type=int, default=0, help="minimum file size in bytes")
     search.add_argument("--limit", type=int, default=30, help="maximum results (default 30)")
     search.add_argument("--refresh", action="store_true", help="rebuild the index before searching")
+    search.add_argument("--watch", action="store_true", help="watch for folder changes until Ctrl+C")
     search.add_argument("--config", help="config file (default ~/.config/flitli/config.toml)")
     search.set_defaults(func=cmd_search)
 

@@ -1,28 +1,59 @@
 """A local index of the user's folders, saved as JSON, so the planner can
-find "my resume" or "the Godot project" without listing folders one by one.
+find "my resume" or "photos from yesterday" without listing folders one by one.
 
-The index is a graph of folders: each folder maps to its subfolders and files.
-It lives in data_dir/filetree.json, is rebuilt when older than MAX_AGE_S or on
-request, and never leaves the computer except as the few lines a search
-returns to the planner."""
+The index is a graph of folders: each folder maps to its subfolders and files,
+with per-file size, extension and modification time stored alongside folder
+stamps so refreshes only re-scan changed directories. It lives in
+data_dir/filetree.json and never leaves the computer except as the few lines a
+search returns to the planner."""
 
 from __future__ import annotations
 
 import fnmatch
 import json
 import os
+import re
+import stat
+import tempfile
+import threading
 import time
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Callable
 
 MAX_AGE_S = 3600.0
 MAX_DEPTH = 5
 MAX_ENTRIES = 60_000
+WATCH_INTERVAL_S = 30.0
 SKIP_DIRS = {
     "node_modules", ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", "env", ".tox", ".cache",
     "AppData", "Library", "$Recycle.Bin", "System Volume Information", "site-packages", "dist", "build",
     "target", ".gradle", ".idea", ".vscode", ".npm", ".cargo", ".rustup", "OneDrive - Personal Vault",
 }
 DEFAULT_FOLDERS = ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Movies", "Projects", "OneDrive")
+
+PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "tiff", "tif", "avif"}
+VIDEO_EXTS = {"mp4", "mov", "webm", "mkv", "avi"}
+DOC_EXTS = {"doc", "docx", "odt", "rtf", "txt", "md"}
+AUDIO_EXTS = {"mp3", "wav", "m4a", "flac", "ogg", "aac"}
+KIND_ALIASES: dict[str, set[str]] = {
+    "image": PHOTO_EXTS,
+    "images": PHOTO_EXTS,
+    "photo": PHOTO_EXTS,
+    "photos": PHOTO_EXTS,
+    "picture": PHOTO_EXTS,
+    "pictures": PHOTO_EXTS,
+    "pdf": {"pdf"},
+    "pdfs": {"pdf"},
+    "video": VIDEO_EXTS,
+    "videos": VIDEO_EXTS,
+    "doc": DOC_EXTS,
+    "docs": DOC_EXTS,
+    "document": DOC_EXTS,
+    "documents": DOC_EXTS,
+    "audio": AUDIO_EXTS,
+}
+_DATE_PHRASE = re.compile(r"(.+?)\s+from\s+(today|yesterday|last[- ]week)", re.I)
 
 
 def default_roots() -> list[Path]:
@@ -31,61 +62,170 @@ def default_roots() -> list[Path]:
     return roots or [home]
 
 
-def build(roots: list[Path], max_depth: int = MAX_DEPTH, max_entries: int = MAX_ENTRIES) -> dict:
-    """Build a folder index while respecting depth and entry limits."""
-    folders: dict[str, dict[str, list[str]]] = {}
+def _scan_dir(folder: Path, remaining: int | None = None) -> tuple[list[str], list[str], dict[str, dict], bool]:
+    """List one folder, collecting regular-file metadata without failing on single bad entries."""
+    dirs: list[str] = []
+    files: list[str] = []
+    meta: dict[str, dict] = {}
+    hit_cap = False
     count = 0
+    with os.scandir(folder) as entries:
+        for e in entries:
+            if e.name.startswith(".") and e.name not in {".config"}:
+                continue
+            try:
+                is_dir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if e.name in SKIP_DIRS:
+                    continue
+                dirs.append(e.name)
+            else:
+                files.append(e.name)
+                try:
+                    st = e.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        meta[e.name] = {
+                            "size": st.st_size,
+                            "type": Path(e.name).suffix.lower()[1:],
+                            "modified_ns": st.st_mtime_ns,
+                        }
+                except OSError:
+                    pass
+            count += 1
+            if remaining is not None and count >= remaining:
+                hit_cap = True
+                break
+    return sorted(dirs), sorted(files), meta, hit_cap
+
+
+def _stat_files(folder: Path, files: list[str]) -> dict[str, dict]:
+    """Refresh file metadata for an unchanged directory listing (edits may leave folder mtime unchanged)."""
+    meta: dict[str, dict] = {}
+    for name in files:
+        path = folder / name
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            meta[name] = {
+                "size": st.st_size,
+                "type": path.suffix.lower()[1:],
+                "modified_ns": st.st_mtime_ns,
+            }
+    return meta
+
+
+def _valid_names(names: object) -> bool:
+    return isinstance(names, list) and all(
+        isinstance(n, str) and n not in ("", ".", "..") and Path(n).name == n for n in names
+    )
+
+
+def _sync(
+    roots: list[Path],
+    previous: dict | None = None,
+    max_depth: int = MAX_DEPTH,
+    max_entries: int = MAX_ENTRIES,
+) -> dict:
+    """Walk roots respecting depth and entry limits, reusing unchanged directory listings."""
+    prev = previous if isinstance(previous, dict) else {}
+    old_folders = prev.get("folders") if isinstance(prev.get("folders"), dict) else {}
+    old_stamps = prev.get("stamps") if isinstance(prev.get("stamps"), dict) else {}
+
+    folders: dict[str, dict[str, list[str]]] = {}
+    meta: dict[str, dict[str, dict]] = {}
+    stamps: dict[str, list[int]] = {}
+    budget = max_entries
     truncated = max_entries <= 0 and bool(roots)
 
-    for root in roots:
+    for root_idx, root in enumerate(roots):
+        if budget <= 0:
+            truncated = True
+            break
         stack = [(root, 0)]
-
-        while stack and count < max_entries:
+        while stack and budget > 0:
             folder, depth = stack.pop()
-            dirs, files = [], []
-
+            key = str(folder)
             try:
-                with os.scandir(folder) as entries:
-                    for e in entries:
-                        if e.name.startswith(".") and e.name not in {".config"}:
-                            continue
-
-                        try:
-                            is_dir = e.is_dir(follow_symlinks=False)
-                        except OSError:
-                            continue
-
-                        if is_dir:
-                            if e.name in SKIP_DIRS:
-                                continue
-
-                            dirs.append(e.name)
-
-                            if depth < max_depth:
-                                stack.append((Path(e.path), depth + 1))
-                        else:
-                            files.append(e.name)
-
-                        count += 1
-
-                        # Enforce the shared entry limit during traversal.
-                        if count >= max_entries:
-                            break
-
-            except OSError:
-                if not dirs and not files:
+                info = folder.stat() if depth == 0 else folder.lstat()
+                if not stat.S_ISDIR(info.st_mode):
                     continue
+                stamp = [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+                cached = old_folders.get(key)
+                can_reuse = (
+                    isinstance(cached, dict)
+                    and old_stamps.get(key) == stamp
+                    and _valid_names(cached.get("dirs"))
+                    and _valid_names(cached.get("files"))
+                )
+                if can_reuse:
+                    dirs = list(cached["dirs"])
+                    files = list(cached["files"])
+                    hit_cap = len(dirs) + len(files) >= budget and (len(dirs) + len(files) > budget)
+                    if len(dirs) + len(files) > budget:
+                        dirs = dirs[:budget]
+                        files = files[:budget - len(dirs)]
+                        hit_cap = True
+                    file_meta = _stat_files(folder, files)
+                else:
+                    dirs, files, file_meta, hit_cap = _scan_dir(folder, budget)
+            except OSError:
+                continue
 
-            folders[str(folder)] = {"dirs": sorted(dirs), "files": sorted(files)}
-
-            if count >= max_entries:
+            budget -= len(dirs) + len(files)
+            folders[key] = {"dirs": dirs, "files": files}
+            meta[key] = file_meta
+            if not hit_cap:
+                stamps[key] = stamp
+            if depth < max_depth and not hit_cap:
+                stack.extend((folder / name, depth + 1) for name in reversed(dirs))
+            if hit_cap or (budget <= 0 and (stack or root_idx + 1 < len(roots))):
                 truncated = True
                 stack.clear()
-
         if truncated:
             break
 
-    return {"built": time.time(), "roots": [str(r) for r in roots], "folders": folders, "truncated": truncated}
+    return {
+        "built": time.time(),
+        "roots": [str(r) for r in roots],
+        "folders": folders,
+        "meta": meta,
+        "stamps": stamps,
+        "truncated": truncated,
+    }
+
+
+def build(roots: list[Path], max_depth: int = MAX_DEPTH, max_entries: int = MAX_ENTRIES) -> dict:
+    """Build a folder index while respecting depth and entry limits."""
+    return _sync(roots, previous=None, max_depth=max_depth, max_entries=max_entries)
+
+
+def _date_bounds(when: str, today: date) -> tuple[date, date]:
+    if when == "last-week":
+        monday = today - timedelta(days=today.weekday())
+        return monday - timedelta(days=7), monday
+    start = today - timedelta(days=int(when == "yesterday"))
+    return start, start + timedelta(days=1)
+
+
+def parse_find_query(pattern: str, kind: str = "", modified: str = "") -> tuple[str, str, str]:
+    """Extract natural-language date/type hints like 'photos from yesterday'."""
+    text = pattern.strip()
+    match = _DATE_PHRASE.fullmatch(text)
+    if match and not modified:
+        head = match[1].strip()
+        modified = match[2].lower().replace(" ", "-")
+        low = head.lower()
+        if low in KIND_ALIASES and not kind:
+            kind, text = low, "*"
+        elif low in ("file", "files", "all", "everything"):
+            text = "*"
+        else:
+            text = head
+    return text or "*", kind, modified
 
 
 class FileTree:
@@ -94,40 +234,160 @@ class FileTree:
         self.roots = roots or default_roots()
         self.data: dict = {}
 
+    def _read_disk(self) -> dict:
+        if not self.path.is_file():
+            return {}
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_disk(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        out = tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", encoding="utf-8", delete=False)
+        tmp = Path(out.name)
+        try:
+            with out:
+                json.dump(data, out, ensure_ascii=False)
+            tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def sync(self, max_depth: int = MAX_DEPTH, max_entries: int = MAX_ENTRIES) -> dict:
+        """Incrementally update the index by reusing unchanged folder listings."""
+        prev = self.data or self._read_disk()
+        data = _sync(self.roots, previous=prev, max_depth=max_depth, max_entries=max_entries)
+        unchanged = (
+            self.path.is_file()
+            and prev.get("roots") == data["roots"]
+            and prev.get("folders") == data["folders"]
+            and prev.get("meta") == data["meta"]
+            and prev.get("stamps") == data["stamps"]
+            and prev.get("truncated") == data["truncated"]
+            and not isinstance(prev.get("built"), bool)
+            and isinstance(prev.get("built"), (int, float))
+            and time.time() - float(prev["built"]) < MAX_AGE_S
+        )
+        if unchanged:
+            self.data = prev
+            return self.data
+        self._write_disk(data)
+        self.data = data
+        return data
+
     def load(self, refresh: bool = False) -> dict:
-        if not refresh and not self.data and self.path.is_file():
-            try:
-                self.data = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                self.data = {}
-        stale = time.time() - float(self.data.get("built", 0)) > MAX_AGE_S
+        if not refresh and not self.data:
+            self.data = self._read_disk()
+        try:
+            built = float(self.data.get("built", 0))
+        except (TypeError, ValueError):
+            built = 0.0
+        stale = time.time() - built > MAX_AGE_S
         same_roots = self.data.get("roots") == [str(r) for r in self.roots]
         if refresh or not self.data or stale or not same_roots:
-            self.data = build(self.roots)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self.path)
+            return self.sync()
         return self.data
 
-    def search(self, pattern: str, limit: int = 30) -> list[str]:
-        """Paths whose name matches `pattern` (a glob such as *.pdf, or words
-        that must all appear in the name, any case). Folders end in a slash."""
-        data = self.load()
+    @staticmethod
+    def _matcher(pattern: str) -> Callable[[str], bool]:
         pat = pattern.strip().lower()
-        glob = any(c in pat for c in "*?[")
+        if any(c in pat for c in "*?["):
+            return lambda name: fnmatch.fnmatchcase(name.lower(), pat)
         words = pat.split()
+        return lambda name: all(w in name.lower() for w in words)
+
+    def _match_entries(self, data: dict, pattern: str, limit: int) -> list[str]:
+        if limit < 1:
+            return []
+        matches = self._matcher(pattern)
         hits: list[str] = []
         for folder, entry in data.get("folders", {}).items():
             for kind in ("dirs", "files"):
-                for name in entry[kind]:
-                    low = name.lower()
-                    ok = fnmatch.fnmatch(low, pat) if glob else all(w in low for w in words)
-                    if ok:
+                for name in entry.get(kind, ()):
+                    if matches(name):
                         hits.append(os.path.join(folder, name) + (os.sep if kind == "dirs" else ""))
                         if len(hits) >= limit:
                             return hits
         return hits
+
+    def search(self, pattern: str, limit: int = 30) -> list[str]:
+        """Paths whose name matches `pattern` (a glob such as *.pdf, or words
+        that must all appear in the name, any case). Folders end in a slash."""
+        return self._match_entries(self.load(), pattern, limit)
+
+    def find(
+        self,
+        pattern: str = "*",
+        limit: int = 30,
+        *,
+        kind: str = "",
+        modified: str = "",
+        min_bytes: int = 0,
+        refresh: bool = False,
+    ) -> list[str]:
+        """Search the index with incremental refresh and optional type, date and size filters."""
+        if limit < 1:
+            return []
+        pattern, kind, modified = parse_find_query(pattern, kind=kind, modified=modified)
+        data = self.load(refresh=bool(refresh or kind or modified or min_bytes))
+        if not (kind or modified or min_bytes):
+            return self._match_entries(data, pattern, limit)
+
+        norm_kind = kind.lower().lstrip(".")
+        types = KIND_ALIASES.get(norm_kind, {norm_kind}) if norm_kind else None
+        start, end = _date_bounds(modified, date.today()) if modified else (None, None)
+        matches = self._matcher(pattern)
+        all_meta = data.get("meta", {})
+        hits: list[str] = []
+        for folder, record in data.get("folders", {}).items():
+            folder_meta = all_meta.get(folder, {})
+            for name in record.get("files", ()):
+                info = folder_meta.get(name)
+                if not isinstance(info, dict):
+                    continue
+                if types is not None and info.get("type", "") not in types:
+                    continue
+                if info.get("size", 0) < min_bytes:
+                    continue
+                if start is not None and end is not None:
+                    try:
+                        day = date.fromtimestamp(info["modified_ns"] // 1_000_000_000)
+                    except (KeyError, TypeError, OSError, ValueError, OverflowError):
+                        continue
+                    if not start <= day < end:
+                        continue
+                if matches(name):
+                    hits.append(os.path.join(folder, name))
+                    if len(hits) >= limit:
+                        return hits
+        return hits
+
+    def watch(
+        self,
+        pattern: str = "*",
+        limit: int = 30,
+        *,
+        kind: str = "",
+        modified: str = "",
+        min_bytes: int = 0,
+        interval: float = WATCH_INTERVAL_S,
+        on_change: Callable[[list[str]], None] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Poll incrementally for folder changes and emit updated match lists."""
+        wait = sleep or time.sleep
+        previous: list[str] | None = None
+        while stop_event is None or not stop_event.is_set():
+            hits = self.find(pattern, limit=limit, kind=kind, modified=modified, min_bytes=min_bytes, refresh=True)
+            if hits != previous:
+                if on_change is not None:
+                    on_change(hits)
+                previous = hits
+            if stop_event is not None and stop_event.is_set():
+                break
+            wait(interval)
 
     def listing(self, folder: str, depth: int = 1, limit: int = 80) -> str:
         data = self.load()
