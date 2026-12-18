@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib.util
 import json
 import os
@@ -204,3 +205,73 @@ class HTTPModel:
         if not self.api_key:
             raise ModelError(f"no API key for {self.vendor} (set {env_hint})")
         return self.api_key
+
+    async def get_json(self, url: str, headers: dict[str, str] | None = None) -> dict:
+        """GET JSON from `url`, scrubbing any error text before raising ModelError."""
+        try:
+            resp = await self.http().get(url, headers=headers or {}, timeout=TIMEOUT)
+        except httpx.TransportError as exc:
+            raise ModelError(f"network problem: {type(exc).__name__}. Check your internet connection.") from None
+        if resp.status_code >= 400:
+            raise ModelError(error_message(resp.status_code, resp.content))
+        try:
+            data = resp.json()
+        except ValueError:
+            raise ModelError("provider returned invalid JSON") from None
+        return data if isinstance(data, dict) else {}
+
+    async def list_models(self) -> list[str] | None:
+        """Model IDs the configured key can access, or None when listing is unsupported."""
+        return None
+
+    async def _stream_sse(self, url: str, headers: dict[str, str], payload: dict) -> AsyncIterator[dict]:
+        """Stream SSE events and enrich HTTP 403 errors with closest available models."""
+        try:
+            async for event in sse_events(self.http(), url, headers, payload):
+                yield event
+        except ModelError as exc:
+            if "HTTP 403" in str(exc):
+                try:
+                    available = await self.list_models()
+                except Exception:
+                    available = None
+                if available:
+                    picks = closest_model(self.model, available) or available[:3]
+                    raise ModelError(f"{exc}. Try one of: {', '.join(picks)}") from None
+            raise
+
+
+def _model_tokens(name: str) -> list[str]:
+    return [tok for tok in re.split(r"[-_./:\s]+", name.lower()) if tok]
+
+
+def closest_model(requested: str, available: list[str], limit: int = 3) -> list[str]:
+    """Return up to `limit` available models closest in name and family to `requested`."""
+    req = requested.strip().lower()
+    if not req or not available or limit < 1:
+        return []
+    req_tokens = _model_tokens(req)
+    req_family = req_tokens[0] if req_tokens else ""
+    req_set = set(req_tokens)
+    candidates = list(dict.fromkeys(m for m in available if isinstance(m, str) and m.strip()))
+
+    def score(cand: str) -> tuple[int, int, int, float]:
+        low = cand.lower()
+        cand_tokens = _model_tokens(low)
+        cand_set = set(cand_tokens)
+        same_family = int(bool(req_family and cand_tokens and cand_tokens[0] == req_family))
+        prefix_match = int(low.startswith(req + "-") or low.startswith(req + ":") or req.startswith(low + "-"))
+        shared_prefix_tokens = 0
+        for a, b in zip(req_tokens, cand_tokens):
+            if a == b:
+                shared_prefix_tokens += 1
+            else:
+                break
+        overlap = len(req_set & cand_set)
+        ratio = difflib.SequenceMatcher(None, req, low).ratio()
+        return (prefix_match, same_family, shared_prefix_tokens * 2 + overlap, ratio)
+
+    non_exact = [c for c in candidates if c.lower() != req]
+    pool = non_exact or candidates
+    ranked = sorted(pool, key=score, reverse=True)
+    return ranked[:limit]

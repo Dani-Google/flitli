@@ -10,3 +10,6 @@ from .openai_chat import OpenAIChat
 class Azure(OpenAIChat):
     def headers(self) -> dict[str, str]:
         return {"content-type": "application/json", "api-key": self.require_key("AZURE_OPENAI_API_KEY")}
+
+    async def list_models(self) -> list[str] | None:
+        return None

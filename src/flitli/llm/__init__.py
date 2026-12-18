@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import httpx
 
-from ..config import Config, ConfigError, split_spec
+from ..config import VENDORS, Config, ConfigError, split_spec
 from .anthropic import Anthropic
 from .azure import Azure
-from .base import ChatModel, Message, ModelError, Usage
+from .base import ChatModel, Message, ModelError, Usage, closest_model, scrub
 from .fake import Fake
 from .gemini import Gemini
 from .openai_chat import OpenAIChat
 from .router import Router
 from .sarvam import Sarvam
 
-__all__ = ["ChatModel", "Message", "ModelError", "Router", "Usage", "get_model"]
+__all__ = [
+    "ChatModel", "Message", "ModelError", "Router", "Usage",
+    "closest_model", "get_model", "list_configured_models",
+]
 
 ADAPTERS = {"openai": OpenAIChat, "anthropic": Anthropic, "gemini": Gemini, "sarvam": Sarvam, "azure": Azure}
 
@@ -29,3 +33,48 @@ def get_model(spec: str, config: Config, client: httpx.AsyncClient | None = None
         raise ConfigError(f"{spec!r} needs a model name, for example {vendor_name}:<model>")
     cls = ADAPTERS[vendor.kind]
     return cls(model=model, api_key=config.api_key(vendor_name), base_url=config.base_url(vendor_name), vendor=vendor_name, client=client)
+
+
+def configured_vendors(config: Config, provider: str = "") -> list[str]:
+    """Vendors to query in `flitli models`: explicit provider, or every configured vendor."""
+    if provider:
+        vendor, _ = split_spec(provider)
+        config.vendor(vendor)  # validate vendor name
+        return [vendor]
+    vendors = [name for name, v in VENDORS.items() if name != "fake" and v.key_envs and config.api_key(name)]
+    for spec in (config.provider, config.screen, config.screen_fast):
+        if spec:
+            v, _ = split_spec(spec)
+            if v in VENDORS and v != "fake" and v not in vendors:
+                vendors.append(v)
+    return vendors
+
+
+async def _query_vendor(vendor: str, config: Config, client: httpx.AsyncClient) -> tuple[str, str, list[str] | str]:
+    try:
+        model = get_model(f"{vendor}:{VENDORS[vendor].default_model or '_'}", config, client=client)
+        names = await model.list_models()
+    except (ConfigError, ModelError) as exc:
+        return vendor, "error", scrub(str(exc))
+    if names is None:
+        return vendor, "unknown", []
+    return vendor, "ok", names
+
+
+def list_configured_models(
+    config: Config,
+    provider: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> list[tuple[str, str, list[str] | str]]:
+    """Query accessible models grouped by provider: [(vendor, status, models_or_error)]."""
+    vendors = configured_vendors(config, provider)
+    if not vendors:
+        return []
+
+    async def gather() -> list[tuple[str, str, list[str] | str]]:
+        if client is not None:
+            return [await _query_vendor(v, config, client) for v in vendors]
+        async with httpx.AsyncClient() as owned:
+            return [await _query_vendor(v, config, owned) for v in vendors]
+
+    return asyncio.run(gather())

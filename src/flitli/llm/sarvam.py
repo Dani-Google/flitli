@@ -16,6 +16,9 @@ class Sarvam(OpenAIChat):
         key = self.require_key("SARVAM_API_KEY")
         return {"content-type": "application/json", "api-subscription-key": key, "authorization": f"Bearer {key}"}
 
+    async def list_models(self) -> list[str] | None:
+        return None
+
     def payload(self, messages: list[Message], max_tokens: int) -> dict:
         body = super().payload(messages, max_tokens)
         body.pop("stream_options")

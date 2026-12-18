@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator
 
-from .base import HTTPModel, Message, ModelError, b64, sse_events
+from .base import HTTPModel, Message, ModelError, b64
 
 
 class Gemini(HTTPModel):
@@ -24,10 +24,25 @@ class Gemini(HTTPModel):
             body["systemInstruction"] = {"parts": [{"text": system}]}
         return body
 
+    async def list_models(self) -> list[str] | None:
+        data = await self.get_json(f"{self.base_url}/models", self.headers())
+        items = data.get("models")
+        if not isinstance(items, list):
+            return None
+        out: list[str] = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and methods and "generateContent" not in methods:
+                continue
+            out.append(str(item["name"]).removeprefix("models/"))
+        return out
+
     async def stream(self, messages: list[Message], max_tokens: int = 1500) -> AsyncIterator[str]:
         model = self.model.removeprefix("models/")
         url = f"{self.base_url}/models/{model}:streamGenerateContent?alt=sse"
-        async for event in sse_events(self.http(), url, self.headers(), self.payload(messages, max_tokens)):
+        async for event in self._stream_sse(url, self.headers(), self.payload(messages, max_tokens)):
             if "error" in event:
                 raise ModelError(str(event["error"].get("message", event["error"])))
             for cand in event.get("candidates") or []:

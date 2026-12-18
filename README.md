@@ -60,6 +60,7 @@ Environment variables work too, and win over the file. Check what Flitli found:
 
 ```bash
 flitli doctor
+flitli models                       # list the models your configured keys can use
 ```
 
 Then just run `flitli` and type tasks one after another, or ask once:
@@ -189,7 +190,7 @@ The screen agent (for apps with no command line) uses `--screen` or `FLITLI_SCRE
 | Vercel AI Gateway | `vercel:<vendor>/<model>` | `AI_GATEWAY_API_KEY` |
 | Ollama, LM Studio, vLLM (on your computer) | `ollama:qwen3` | none |
 
-Model names change often; check each provider's current list. A server on another address: `FLITLI_<VENDOR>_BASE_URL`, for example `FLITLI_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1`. Plain `http://` is accepted only for this computer.
+Model names change often; run `flitli models` to list the models your keys can use. A server on another address: `FLITLI_<VENDOR>_BASE_URL`, for example `FLITLI_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1`. Plain `http://` is accepted only for this computer.
 
 ## What leaves your computer
 
@@ -205,7 +206,7 @@ Nothing else: no telemetry, and no screenshots unless a step needs the screen ag
 
 ```
 src/flitli/
-  cli.py          the flitli command: do, live, search, doctor, languages
+  cli.py          the flitli command: do, live, search, models, doctor, languages
   config.py       settings, providers and their keys
   languages.py    22 Indian languages and their codes
   llm/            one small adapter per API format (OpenAI-style, Claude, Gemini, Sarvam, Azure)

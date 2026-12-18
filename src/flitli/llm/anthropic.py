@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import AsyncIterator
 
-from .base import HTTPModel, Message, ModelError, b64, sse_events
+from .base import HTTPModel, Message, ModelError, b64
 
 API_VERSION = "2023-06-01"
 # Prompt caching (issue #39): mark the stable start of the prompt so the next
@@ -59,9 +59,16 @@ class Anthropic(HTTPModel):
                 stable["content"][-1]["cache_control"] = CACHE
         return body
 
+    async def list_models(self) -> list[str] | None:
+        data = await self.get_json(f"{self.base_url}/models", self.headers())
+        items = data.get("data")
+        if not isinstance(items, list):
+            return None
+        return [m["id"] for m in items if isinstance(m, dict) and m.get("id")]
+
     async def stream(self, messages: list[Message], max_tokens: int = 1500) -> AsyncIterator[str]:
         url = f"{self.base_url}/messages"
-        async for event in sse_events(self.http(), url, self.headers(), self.payload(messages, max_tokens)):
+        async for event in self._stream_sse(url, self.headers(), self.payload(messages, max_tokens)):
             kind = event.get("type")
             if kind == "content_block_delta":
                 delta = event.get("delta") or {}

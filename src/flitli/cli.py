@@ -141,8 +141,12 @@ def friendly(exc: BaseException) -> str:
 
     text = scrub(str(exc)) or type(exc).__name__
     if isinstance(exc, ModelError):
-        if "HTTP 401" in text or "HTTP 403" in text:
+        if "HTTP 401" in text:
             return f"the model provider refused the key ({text}). Check the key in your .env file."
+        if "HTTP 403" in text:
+            if "Try one of:" in text:
+                return f"the model provider refused access ({text})."
+            return f"the model provider refused access ({text}). Check your key or run `flitli models`."
         if "HTTP 404" in text:
             return f"model not found ({text}). Check the model name after the colon in --provider."
         if "HTTP 429" in text:
@@ -283,6 +287,43 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def cmd_models(args) -> int:
+    import json
+
+    from .llm import list_configured_models
+
+    cfg = load(args.config)
+    results = list_configured_models(cfg, provider=args.provider or "")
+    if not results:
+        if args.json:
+            print("{}")
+        else:
+            print("No model keys configured. Set a key (e.g. OPENAI_API_KEY) or pass --provider ollama.")
+        return 0
+    if args.json:
+        payload = {
+            vendor: ({"status": status, "models": val} if status != "error" else {"status": status, "error": val})
+            for vendor, status, val in results
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for i, (vendor, status, val) in enumerate(results):
+            if i:
+                print()
+            print(f"{vendor}:")
+            if status == "ok":
+                if val:
+                    for name in val:
+                        print(f"  {name}")
+                else:
+                    print("  (none returned)")
+            elif status == "unknown":
+                print("  unknown (no listing endpoint)")
+            else:
+                print(f"  error: {val}")
+    return 1 if all(status == "error" for _, status, _ in results) else 0
+
+
 def cmd_languages(args) -> int:
     from .voice.tts import VOICES
 
@@ -349,6 +390,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     lang = sub.add_parser("languages", help="list the languages Flitli understands and speaks")
     lang.set_defaults(func=cmd_languages)
+
+    mods = sub.add_parser("models", help="list models available for your configured keys")
+    mods.add_argument("--provider", help="check a single provider, e.g. openai, anthropic, gemini, ollama")
+    mods.add_argument("--json", action="store_true", help="print the model list as JSON")
+    mods.add_argument("--config", help="config file (default ~/.config/flitli/config.toml)")
+    mods.set_defaults(func=cmd_models)
     return p
 
 
