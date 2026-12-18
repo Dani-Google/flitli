@@ -74,6 +74,37 @@ VENDORS: dict[str, Vendor] = {
 ALIASES = {"claude": "anthropic", "google": "gemini", "kimi": "moonshot", "grok": "xai", "aws": "bedrock"}
 
 SEEING_KINDS = ("anthropic", "gemini", "openai", "azure", "fake")  # adapters that send images
+DEFAULT_PRIVATE_APPS: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "lastpass",
+    "dashlane",
+    "proton pass",
+    "netbanking",
+    "hdfc",
+    "icici",
+    "sbi",
+    "axis bank",
+    "kotak",
+    "paypal",
+    "paytm",
+    "phonepe",
+    "gpay",
+    "google pay",
+    "zerodha",
+    "kite",
+    "metamask",
+    "phantom",
+    "exodus",
+    "electrum",
+    "ledger live",
+    "trezor",
+    "signal",
+    "whatsapp",
+    "telegram",
+)
 
 DEFAULT_PATH = Path.home() / ".config" / "flitli" / "config.toml"
 
@@ -134,6 +165,8 @@ class Config:
     screen_fast: str = ""  # optional small fast vendor:model for routine screen steps; "" = off
     screen_guard: bool = True  # second risk check for screen steps (rules-first, offline)
     screen_guard_model: str = ""  # optional small local vendor:model for guard second opinion
+    private_apps: tuple[str, ...] = ()  # empty = use screen.redact.DEFAULT_PRIVATE_APPS
+    screen_debug: bool = False  # never save screenshots to disk unless explicitly enabled
 
     def vendor(self, name: str) -> Vendor:
         name = ALIASES.get(name, name)
@@ -224,7 +257,7 @@ class Config:
 
 FIELDS = (
     "provider", "stt", "screen", "screen_fast", "screen_guard", "screen_guard_model",
-    "voice_layer", "language", "data_dir", "max_turns",
+    "private_apps", "screen_debug", "voice_layer", "language", "data_dir", "max_turns",
 )
 
 ENV_FILES = (Path(".env"), Path.home() / ".config" / "flitli" / ".env")
@@ -303,6 +336,14 @@ def load(path: str | Path | None = None, **overrides) -> Config:
             raise ConfigError("screen_guard must be true or false")
     else:
         cfg.screen_guard = bool(cfg.screen_guard)
+    if isinstance(cfg.private_apps, str):
+        cfg.private_apps = tuple(p.strip() for p in cfg.private_apps.split(",") if p.strip())
+    else:
+        cfg.private_apps = tuple(str(p).strip() for p in cfg.private_apps if str(p).strip())
+    if isinstance(cfg.screen_debug, str):
+        cfg.screen_debug = cfg.screen_debug.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        cfg.screen_debug = bool(cfg.screen_debug)
     try:
         cfg.max_turns = int(cfg.max_turns)
     except (TypeError, ValueError):

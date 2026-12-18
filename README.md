@@ -205,7 +205,7 @@ Model names change often; run `flitli models` to list the models your keys can u
 |---|---|---|
 | The model you picked | Your task, the output of the commands it ran (cut to a few thousand characters), a few matching paths from the folder index, web pages as text | Every step of a task |
 | The voice layer (Sarvam, Gemini Live or OpenAI live) | Your recorded voice (up to 30 seconds); with `--speak`, the reply text | Each spoken task and reply |
-| The screen model, for gui steps | Screenshots of your screen | Each step in an app with no command line |
+| The screen model, for gui steps | Screenshots of your screen (password fields blacked out locally; hidden for private apps) | Each step in an app with no command line |
 
 Nothing else: no telemetry, and no screenshots unless a step needs the screen agent (`--no-screen` turns it off). With Ollama and typed tasks, nothing leaves your computer at all.
 
