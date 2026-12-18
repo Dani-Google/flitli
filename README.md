@@ -87,6 +87,8 @@ To let it use websites, install [agent-browser](https://github.com/vercel-labs/a
 
 No key yet? `flitli do --provider fake "hi"` runs a scripted demo with no network.
 
+Want to benchmark step latency offline? Run `flitli bench --dry-run` (or save JSON with `--output run1.json` and compare two runs with `flitli bench --compare run1.json run2.json`).
+
 ## Search local files offline
 
 Search file and folder names without a model, API key or internet connection.
@@ -206,7 +208,7 @@ Nothing else: no telemetry, and no screenshots unless a step needs the screen ag
 
 ```
 src/flitli/
-  cli.py          the flitli command: do, live, search, models, doctor, languages
+  cli.py          the flitli command: do, live, search, bench, models, doctor, languages
   config.py       settings, providers and their keys
   languages.py    22 Indian languages and their codes
   llm/            one small adapter per API format (OpenAI-style, Claude, Gemini, Sarvam, Azure)
