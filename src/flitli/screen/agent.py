@@ -33,6 +33,7 @@ from typing import Callable
 
 from ..llm.base import Message
 from .elements import Numbering, Perception, changes
+from .guard import RiskGuard, combine
 from .watch import changed
 
 MAX_STEPS = 25
@@ -107,6 +108,7 @@ class Action:
     app: str = ""  # open: a program name
     sx: int | None = None  # where it happens, in screen pixels (resolved before running)
     sy: int | None = None
+    control_label: str = ""  # target control kind + name for risk guard
 
 
 class ActionStream:
@@ -209,6 +211,7 @@ class ScreenAgent:
     watcher: object = None  # a watch.Watcher: live view, settle and change checks
     reader_factory: Callable | None = None  # () -> elements.Reader, made on the controls thread
     delta: bool = DELTA  # same window as last turn: send only the changed controls
+    guard: object | None = None  # RiskGuard; defaults to offline rules-only check
 
     def _read(self):
         """(the front window's controls or None, how they were got)."""
@@ -418,6 +421,7 @@ class ScreenAgent:
                 self._want_look = True
                 return f"there is no control #{act.target} in the list"
             act.sx, act.sy = el.centre
+            act.control_label = f"{el.kind} {el.name}".strip()
             act.why = act.why or f"#{act.target} {el.name}"
         elif act.x is not None:
             act.sx, act.sy = shot.to_screen(act.x, act.y)
@@ -430,7 +434,12 @@ class ScreenAgent:
         if act.sx is not None:
             self.hooks.point(act.sx, act.sy, label)
         self.hooks.log(f"{act.action}: {label}")
-        if act.risky:
+        guard = self.guard if self.guard is not None else RiskGuard()
+        verdict = combine(act.risky, await guard.check(act, act.control_label))
+        if verdict.decision == "block":
+            reason = verdict.reason or label
+            return f"blocked by safety guard: {reason}. Nothing more was done on screen."
+        if verdict.decision == "ask":
             if not self.hooks.confirm(label):
                 return f"the user said no to: {label}. Nothing more was done on screen."
             self._left_at = None  # answering may move the mouse; that is not a take-over

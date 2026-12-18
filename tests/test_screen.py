@@ -454,3 +454,58 @@ def test_prompt_and_controls_tell_the_model_to_be_careful():
     system, user = model.seen[0][0].content, model.seen[0][1].content
     assert "never open a second copy" in system and "Never close windows" in system and "Ctrl+N" in system
     assert 'Open windows: "notes.txt - Notepad"' in user
+
+
+def test_guard_can_only_make_steps_stricter(monkeypatch):
+    import asyncio
+    import time
+
+    from flitli.config import load
+    from flitli.screen import guard
+
+    assert guard.combine(False, guard.Verdict("ask", "delete")).decision == "ask"
+    assert guard.combine(False, guard.Verdict("block", "secret")).decision == "block"
+    assert guard.combine(True, guard.Verdict("allow")).decision == "ask"
+    assert guard.combine(True, guard.Verdict("block", "secret")).decision == "block"
+
+    # Optional model second opinion can escalate allow -> ask, never loosen ask -> allow.
+    loosen_model = Fake(replies=['{"decision": "allow", "reason": "ok"}'])
+    rg = guard.RiskGuard(model=loosen_model, enabled=True)
+    assert asyncio.run(rg.check(parse_action('{"action": "click", "x": 1, "y": 1, "why": "Delete item"}'))).decision == "ask"
+
+    strict_model = Fake(replies=['{"decision": "block", "reason": "risky target"}'])
+    rg_strict = guard.RiskGuard(model=strict_model, enabled=True)
+    assert asyncio.run(rg_strict.check(parse_action('{"action": "click", "x": 1, "y": 1, "why": "Open folder"}'))).decision == "block"
+
+    # Rules-only mode runs well under 50 ms per step.
+    act = parse_action('{"action": "click", "x": 1, "y": 1, "why": "Open menu"}')
+    t0 = time.perf_counter()
+    for _ in range(100):
+        guard.check_rules(act, "Button Open")
+    assert ((time.perf_counter() - t0) / 100) * 1000 < 50.0
+
+    # Config switch is on by default and can be toggled off.
+    assert load().screen_guard is True
+    monkeypatch.setenv("FLITLI_SCREEN_GUARD", "0")
+    assert load().screen_guard is False
+
+
+def test_guard_delete_button_waits_for_confirm_and_blocks_passwords():
+    items = pick([raw("Button", "Delete", (100, 40, 80, 30)), raw("Edit", "Password", (200, 40, 80, 30))])
+    snap = Snapshot("Settings", items)
+
+    # Even when the main model omits risky=true, clicking Delete button must ask first.
+    c, asked = FakeControl(), []
+    model = Fake(replies=[json.dumps({"action": "click", "target": 1, "why": "remove entry"})])
+    a = ScreenAgent(model, shot, c, ScreenHooks(confirm=lambda q: asked.append(q) or False),
+                    settle_s=0, reader_factory=lambda: FakeReader(snap))
+    out = a.run("delete entry")
+    assert "said no" in out and asked == ["remove entry"] and c.calls == []
+
+    # Typing into Password or pressing shift+delete is blocked outright without confirming or clicking.
+    c2, asked2 = FakeControl(), []
+    model2 = Fake(replies=[json.dumps({"action": "type", "target": 2, "text": "hunter2", "why": "fill field"})])
+    a2 = ScreenAgent(model2, shot, c2, ScreenHooks(confirm=lambda q: asked2.append(q) or True),
+                     settle_s=0, reader_factory=lambda: FakeReader(snap))
+    out2 = a2.run("sign in")
+    assert "blocked by safety guard" in out2 and asked2 == [] and c2.calls == []

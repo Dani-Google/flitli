@@ -137,6 +137,8 @@ class Config:
     max_turns: int = 15
     base_urls: dict[str, str] = field(default_factory=dict)
     screen_fast: str = ""  # optional small fast vendor:model for routine screen steps; "" = off
+    screen_guard: bool = True  # second risk check for screen steps (rules-first, offline)
+    screen_guard_model: str = ""  # optional small local vendor:model for guard second opinion
 
     def vendor(self, name: str) -> Vendor:
         name = ALIASES.get(name, name)
@@ -225,7 +227,10 @@ class Config:
         raise ConfigError("no speech-to-text: set SARVAM_API_KEY (22 Indian languages), GEMINI_API_KEY (Gemini Live) or OPENAI_API_KEY (OpenAI live), or pass --stt")
 
 
-FIELDS = ("provider", "stt", "screen", "screen_fast", "voice_layer", "language", "data_dir", "max_turns")
+FIELDS = (
+    "provider", "stt", "screen", "screen_fast", "screen_guard", "screen_guard_model",
+    "voice_layer", "language", "data_dir", "max_turns",
+)
 
 ENV_FILES = (Path(".env"), Path.home() / ".config" / "flitli" / ".env")
 
@@ -293,6 +298,16 @@ def load(path: str | Path | None = None, **overrides) -> Config:
     for key, value in overrides.items():
         if value is not None:
             setattr(cfg, key, value)
+    if isinstance(cfg.screen_guard, str):
+        low = cfg.screen_guard.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            cfg.screen_guard = True
+        elif low in {"0", "false", "no", "off"}:
+            cfg.screen_guard = False
+        else:
+            raise ConfigError("screen_guard must be true or false")
+    else:
+        cfg.screen_guard = bool(cfg.screen_guard)
     try:
         cfg.max_turns = int(cfg.max_turns)
     except (TypeError, ValueError):
