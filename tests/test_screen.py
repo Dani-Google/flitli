@@ -456,6 +456,83 @@ def test_prompt_and_controls_tell_the_model_to_be_careful():
     assert 'Open windows: "notes.txt - Notepad"' in user
 
 
+def test_dry_run_plans_three_steps_without_mouse_or_keyboard():
+    class StrictControl:
+        def click(self, *a, **kw):
+            raise AssertionError("click must not be called in dry-run")
+
+        def type_text(self, *a, **kw):
+            raise AssertionError("type_text must not be called in dry-run")
+
+        def press(self, *a, **kw):
+            raise AssertionError("press must not be called in dry-run")
+
+        def scroll(self, *a, **kw):
+            raise AssertionError("scroll must not be called in dry-run")
+
+        def cursor(self):
+            return (0, 0)
+
+    items = pick([raw("Button", "Save", (100, 40, 80, 30)), raw("Edit", "Name", (100, 90, 120, 30))])
+    snap = Snapshot("Editor", items)
+    printed, shown = [], []
+    replies = [
+        json.dumps({"actions": [
+            {"action": "type", "target": 2, "text": "notes.txt", "why": "enter filename"},
+            {"action": "click", "target": 1, "why": "save file"},
+            {"action": "key", "keys": "enter", "why": "confirm"},
+        ]}),
+        json.dumps({"action": "done", "summary": "ready"}),
+    ]
+    a = ScreenAgent(
+        Fake(replies=replies),
+        shot,
+        StrictControl(),
+        ScreenHooks(show=shown.append),
+        settle_s=0,
+        reader_factory=lambda: FakeReader(snap),
+        dry_run=True,
+        printer=printed.append,
+    )
+    out = a.run("save notes")
+    assert len(printed) == 1
+    assert "1. type #2 Edit Name" in out
+    assert "2. click #1 Button Save" in out
+    assert "3. key enter" in out
+    plan_events = [e for e in shown if e.get("kind") == "plan"]
+    assert len(plan_events) == 3
+    assert plan_events[1]["box"] == (100, 40, 80, 30)
+
+
+def test_dry_run_plans_reflex_without_running(monkeypatch, tmp_path):
+    import sys
+    from unittest.mock import Mock
+
+    from flitli import live
+    from flitli.config import load
+    from flitli.live import Live
+    from flitli.screen import control
+
+    class ForbiddenWindows:
+        def cursor(self):
+            raise AssertionError("cursor must not be called in dry-run")
+
+        def scroll(self, *a, **kw):
+            raise AssertionError("scroll must not be called in dry-run")
+
+        def press(self, *a, **kw):
+            raise AssertionError("press must not be called in dry-run")
+
+    monkeypatch.setattr(control, "Windows", ForbiddenWindows)
+    events = []
+    lv = Live(load(None, provider="fake"), events.append, speak=False, cwd=str(tmp_path), dry_run=True)
+    # Exercise the Windows-only reflex without changing the platform for other modules.
+    monkeypatch.setattr(live, "sys", Mock(wraps=sys, platform="win32"))
+    lv.work(text="scroll down")
+    assert any(e[0] == "show" and e[1].get("kind") == "plan" for e in events)
+    assert events[-1][:2] == ("state", "done") and "Dry run:" in events[-1][2]
+
+
 def test_guard_can_only_make_steps_stricter(monkeypatch):
     import asyncio
     import time

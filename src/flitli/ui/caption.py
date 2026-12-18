@@ -20,6 +20,16 @@ def truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def format_step_list(steps: list[str], max_lines: int = 4) -> str:
+    """Compact multi-line step list for the caption pill in dry-run mode."""
+    if not steps:
+        return ""
+    shown = [truncate(s, DETAIL_MAX) for s in steps[-max_lines:]]
+    if len(steps) > max_lines:
+        shown.insert(0, f"… ({len(steps) - max_lines} earlier)")
+    return "\n".join(shown)
+
+
 def pill_box(x: float, y: float, w: float, h: float, stage_w: float, stage_h: float,
              dx: float = 22, dy: float = 26) -> tuple[float, float]:
     """Top-left of a w*h pill for a pointer at (x, y): right/below by default,
@@ -60,11 +70,12 @@ class Caption:  # pragma: no cover - drawn on a canvas
         self.detail = c.create_text(0, 0, anchor="nw", text="", fill=CREAM, font=self.font_d, state="hidden")
         self.items = (self.bg, self.dot, self.title, self.detail)
 
-    def say(self, title: str, detail: str = "", accent: str = "#ffb62b") -> None:
+    def say(self, title: str, detail: str = "", accent: str = "#ffb62b", *, keep_newlines: bool = False) -> None:
         c = self.stage.canvas
         self.accent = accent
         c.itemconfigure(self.title, text=truncate(title, TITLE_MAX))
-        c.itemconfigure(self.detail, text=truncate(detail, DETAIL_MAX), state="normal" if detail else "hidden")
+        detail_text = detail if keep_newlines else truncate(detail, DETAIL_MAX)
+        c.itemconfigure(self.detail, text=detail_text, state="normal" if detail_text else "hidden")
         c.itemconfigure(self.dot, fill=accent)
         tb = c.bbox(self.title)
         w = tb[2] - tb[0]
@@ -84,6 +95,12 @@ class Caption:  # pragma: no cover - drawn on a canvas
             self.dock_top()
         elif self.last_point:
             self.follow(*self.last_point)
+
+    def show_plan(self, steps: list[str], accent: str = "#ffb62b") -> None:
+        """Display the dry-run step list inside the caption pill."""
+        self.say(f"Dry run ({len(steps)} step{'s' if len(steps) != 1 else ''})",
+                 format_step_list(steps), accent=accent, keep_newlines=True)
+        self.dock_top()
 
     def follow(self, x: float, y: float) -> None:
         if not self.shown:

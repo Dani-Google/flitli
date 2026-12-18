@@ -86,6 +86,12 @@ def chevron_points(cx: float, cy: float, up: bool, size: float = 7) -> list[floa
     return [cx - size, cy - d, cx, cy + d, cx + size, cy - d]
 
 
+def target_rect(box: tuple[int, int, int, int]) -> tuple[float, float, float, float]:
+    """Convert (left, top, width, height) into canvas/screen (x0, y0, x1, y1)."""
+    x, y, w, h = box
+    return float(x), float(y), float(x + max(1, w)), float(y + max(1, h))
+
+
 # ---------------------------------------------------------------- the pointer
 class AgentPointer:
     def __init__(self, stage, wing_frames: list) -> None:
@@ -101,6 +107,7 @@ class AgentPointer:
         self._pending_type: tuple[str, ] | None = None
         self._chip: tuple[str, float] | None = None
         self._scroll: tuple[float, float, int, float] | None = None
+        self._highlight: tuple[int, int, int, int] | None = None
         self._land_t0: float | None = None
         self._state: dict = {}  # item -> last state, to skip no-op config calls
         self._last_fade = -1.0
@@ -138,6 +145,8 @@ class AgentPointer:
         self._bub_bg = c.create_polygon(rounded_rect_points(0, 0, 10, 10), smooth=True, fill=CHIP_BG,
                                         outline=CHIP_EDGE, width=2, state="hidden")
         self._bub_tx = c.create_text(0, 0, text="", fill=WHITE, font=FONT, anchor="w", state="hidden")
+        self._box_rect = c.create_polygon(rounded_rect_points(0, 0, 10, 10), smooth=True, fill="",
+                                          outline=AMBER, width=3, state="hidden")
         self._built = True
 
     def _show(self, item, shown: bool) -> None:
@@ -191,6 +200,22 @@ class AgentPointer:
         self._ensure_stage()
         self._scroll = (float(x), float(y), 1 if amount > 0 else -1, time.monotonic())  # amount > 0 scrolls up
 
+    def highlight(self, box: tuple[int, int, int, int]) -> None:
+        """Draw a highlight frame around `box` (left, top, width, height) without moving the mouse."""
+        self._ensure_stage()
+        self._highlight = tuple(int(v) for v in box)  # type: ignore[assignment]
+        x0, y0, x1, y1 = target_rect(self._highlight)
+        cx0, cy0 = self.stage.to_canvas(x0, y0)
+        cx1, cy1 = self.stage.to_canvas(x1, y1)
+        self.c.coords(self._box_rect, *rounded_rect_points(cx0, cy0, cx1, cy1))
+        self.c.itemconfigure(self._box_rect, outline=AMBER)
+        self._show(self._box_rect, True)
+
+    def clear_highlight(self) -> None:
+        self._highlight = None
+        if self._built:
+            self._show(self._box_rect, False)
+
     def land(self) -> None:
         if not self._built or self._pos is None and not self.busy:
             return
@@ -204,11 +229,11 @@ class AgentPointer:
     def _finish_land(self) -> None:
         for item in (self._trail_items + self._ring_items + self._chev_items +
                      [self._shadow, self._arrow, self._fly, self._chip_bg, self._chip_tx,
-                      self._bub_bg, self._bub_tx]):
+                      self._bub_bg, self._bub_tx, self._box_rect]):
             self._show(item, False)
         self._trail.clear()
         self._pos = None
-        self._flight = self._typing = self._chip = self._scroll = None
+        self._flight = self._typing = self._chip = self._scroll = self._highlight = None
         self._ripples = []
         self._land_t0 = None
         self._last_fade = -1.0

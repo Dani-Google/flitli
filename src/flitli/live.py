@@ -116,12 +116,13 @@ class Live:
 
     def __init__(self, cfg: Config, post: Post, speak: bool = True, cwd: str | None = None,
                  listen: Listen | None = None, screen: bool = True,
-                 prefetch: Callable[[], None] | None = None):
+                 prefetch: Callable[[], None] | None = None, dry_run: bool = False):
         self.cfg = cfg
         self.post = post
         self.speak_enabled = speak
         self.listen = listen
         self.screen = screen  # let the agent use the screen agent for gui steps
+        self.dry_run = dry_run
         self.cwd = cwd or os.path.expanduser("~")
         self._thread: threading.Thread | None = None
         self._answer = threading.Event()
@@ -293,11 +294,17 @@ class Live:
         model call. False when the task needs the agent."""
         if not self.screen or sys.platform != "win32":
             return False
-        from .screen.reflex import match
+        from .screen.reflex import format_plan, match
 
         r = match(task)
         if r is None:
             return False
+        if self.dry_run:
+            plan_line = format_plan(r, 1)
+            print(f"Dry-run plan (no clicks or keys ran):\n{plan_line}", flush=True)
+            self.post(("show", {"kind": "plan", "steps": [plan_line]}))
+            self.post(("state", "done", f"Dry run: {r.why}", "dry-run"))
+            return True
         from .screen.control import Windows
 
         c = Windows()
@@ -352,7 +359,8 @@ class Live:
                 self.post(("state", "acting", step.split(": ", 1)[-1], task))
 
             gui = make_gui(self.cfg, language, confirm, log=screen_log, point=self._point,
-                           stopped=self._stopped.is_set, show=lambda e: self.post(("show", e)))
+                           stopped=self._stopped.is_set, show=lambda e: self.post(("show", e)),
+                           dry_run=self.dry_run)
         agent = DoAgent(model, Hooks(confirm=confirm, say=say, log=log, gui=gui), self.cfg.data_dir,
                         language=language, cwd=self.cwd, max_turns=self.cfg.max_turns)
         self.post(("state", "thinking", "Thinking…", task))

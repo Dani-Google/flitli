@@ -114,7 +114,7 @@ def run_task(args, cfg: Config, task: str) -> int:
     if not args.no_screen:
         from .screen.setup import make_gui
 
-        gui = make_gui(cfg, language, confirm, log=log)
+        gui = make_gui(cfg, language, confirm, log=log, dry_run=bool(getattr(args, "dry_run", False)))
     browser_profile = bool(getattr(args, "browser_profile", False)) or os.environ.get("FLITLI_BROWSER_PROFILE", "") == "1"
     browser_cdp = (getattr(args, "browser_cdp", None) or os.environ.get("FLITLI_BROWSER_CDP", "") or "").strip()
     agent = DoAgent(model, Hooks(confirm=confirm, say=say, log=log, gui=gui), cfg.data_dir, language=language,
@@ -179,7 +179,7 @@ def cmd_live(args) -> int:
     dpi_aware()  # before any window: Flitli's windows, screenshots and clicks then share one pixel grid
     cwd = args.cwd or os.path.expanduser("~")
     return overlay.run(lambda post, listen: Live(cfg, post, speak=not args.mute, cwd=cwd, listen=listen,
-                                                 screen=not args.no_screen))
+                                                 screen=not args.no_screen, dry_run=bool(getattr(args, "dry_run", False))))
 
 
 def cmd_search(args) -> int:
@@ -353,6 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--speak", action="store_true", help="say replies aloud with the voice layer")
     d.add_argument("--screen", help="model that looks at the screen for gui steps, e.g. anthropic:claude-sonnet-5-5")
     d.add_argument("--no-screen", action="store_true", help="never use the mouse and keyboard; commands and browser only")
+    d.add_argument("--dry-run", action="store_true", help="plan and highlight screen steps without clicking or typing")
     d.add_argument("--browser-profile", action="store_true", help="attach to your running signed-in Chrome (--auto-connect) after asking permission")
     d.add_argument("--browser-cdp", help="attach to a Chrome DevTools port or URL (--cdp) after asking permission")
     d.add_argument("--cwd", help="folder commands run in (default: the current folder)")
@@ -371,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     lv.add_argument("--mute", action="store_true", help="show replies without speaking them")
     lv.add_argument("--screen", help="model that looks at the screen, e.g. anthropic:claude-sonnet-5-5 (default: Claude or Gemini)")
     lv.add_argument("--no-screen", action="store_true", help="never use the mouse and keyboard; commands and browser only")
+    lv.add_argument("--dry-run", action="store_true", help="plan and highlight screen steps without clicking or typing")
     lv.add_argument("--demo", action="store_true", help="show the pointer on a scripted tour: no model, no keys, nothing is clicked or typed")
     lv.add_argument("--config", help="config file (default ~/.config/flitli/config.toml)")
     lv.set_defaults(func=cmd_live)

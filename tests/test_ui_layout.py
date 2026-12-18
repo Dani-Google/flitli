@@ -1,5 +1,6 @@
-from flitli.ui.caption import pill_box, truncate
+from flitli.ui.caption import format_step_list, pill_box, truncate
 from flitli.ui.glow import blend, pulse_level
+from flitli.ui.pointer import target_rect
 
 
 def test_pill_normal_placement():
@@ -42,3 +43,11 @@ def test_blend():
 def test_pulse_level_range():
     for i in range(20):
         assert 0.0 <= pulse_level(i * 0.1, 1.6) <= 1.0
+
+
+def test_dry_run_layout_helpers():
+    assert target_rect((10, 20, 80, 30)) == (10.0, 20.0, 90.0, 50.0)
+    steps = [f"{i}. click #1 Button B{i}" for i in range(1, 6)]
+    text = format_step_list(steps, max_lines=3)
+    assert text.splitlines()[0] == "… (2 earlier)"
+    assert "5. click #1 Button B5" in text

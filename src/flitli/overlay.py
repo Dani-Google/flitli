@@ -244,6 +244,14 @@ class Overlay:  # pragma: no cover - a window
         kind = d.get("kind")
         if kind == "step":
             self._say(f"Step {d.get('n', '')} · {d.get('why') or d.get('action', '')}".strip())
+        elif kind == "plan":
+            box = d.get("box")
+            if box:
+                self._ui(self.pointer.highlight, box)
+            steps = d.get("steps") or []
+            if steps:
+                self.caption_until = time.monotonic() + FLASH_S
+                self._ui(self.caption.show_plan, steps)
         elif kind == "click":
             self._ui(self.pointer.click, d["x"], d["y"], d.get("button", "left"), d.get("times", 1))
             times, button = d.get("times", 1), d.get("button", "left")

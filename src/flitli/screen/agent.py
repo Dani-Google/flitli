@@ -108,7 +108,8 @@ class Action:
     app: str = ""  # open: a program name
     sx: int | None = None  # where it happens, in screen pixels (resolved before running)
     sy: int | None = None
-    control_label: str = ""  # target control kind + name for risk guard
+    target_box: tuple[int, int, int, int] | None = None  # (left, top, width, height) in screen pixels
+    control_label: str = ""  # target control kind + name
 
 
 class ActionStream:
@@ -211,6 +212,8 @@ class ScreenAgent:
     watcher: object = None  # a watch.Watcher: live view, settle and change checks
     reader_factory: Callable | None = None  # () -> elements.Reader, made on the controls thread
     delta: bool = DELTA  # same window as last turn: send only the changed controls
+    dry_run: bool = False  # plan and highlight steps without moving the mouse or typing
+    printer: Callable[[str], None] = print  # where the dry-run plan is printed
     guard: object | None = None  # RiskGuard; defaults to offline rules-only check
 
     def _read(self):
@@ -295,6 +298,7 @@ class ScreenAgent:
         self._numbers = Numbering()  # #numbers that stay the same while the window does
         self._convo: list[Message] | None = None  # the running prompt delta turns add to
         self._told = 0  # how many of done_steps the model has been told about
+        self.planned_steps: list[str] = []
         while self.steps < self.max_steps:
             if self.hooks.stopped():
                 return "stopped by the user"
@@ -325,8 +329,12 @@ class ScreenAgent:
                         if act.action in ("done", "fail") and ran:
                             break  # finish only after seeing the screen again
                         if act.action == "done":
+                            if self.dry_run:
+                                return self._finish_dry_run(act.summary or "done")
                             return act.summary or "done"
                         if act.action == "fail":
+                            if self.dry_run:
+                                return self._finish_dry_run(act.summary or act.why)
                             return f"could not do it on screen: {act.summary or act.why}"
                         if act.action == "look":
                             self._want_look = looked = True
@@ -367,7 +375,18 @@ class ScreenAgent:
             if problems >= 3:
                 return f"the screen agent could not continue: {error}"
             self.done_steps.append(f"(my last answer was not valid: {error}; answer with JSON only)")
+        if self.dry_run and self.planned_steps:
+            return self._finish_dry_run("reached step limit")
         return f"stopped after {self.max_steps} screen steps without finishing"
+
+    def _finish_dry_run(self, summary: str) -> str:
+        header = f"Dry-run plan ({len(self.planned_steps)} steps, no clicks or keys ran):"
+        body = "\n".join(self.planned_steps) if self.planned_steps else "(no screen steps planned)"
+        plan = f"{header}\n{body}"
+        if summary and summary != "done":
+            plan += f"\nSummary: {summary}"
+        self.printer(plan)
+        return plan
 
     def _prompt(self, goal: str, snap, before, shot, picture: bool) -> tuple[list[Message], str]:
         """This turn's messages and "full" or "delta". After a text-only turn in
@@ -421,6 +440,7 @@ class ScreenAgent:
                 self._want_look = True
                 return f"there is no control #{act.target} in the list"
             act.sx, act.sy = el.centre
+            act.target_box = el.box
             act.control_label = f"{el.kind} {el.name}".strip()
             act.why = act.why or f"#{act.target} {el.name}"
         elif act.x is not None:
@@ -430,6 +450,21 @@ class ScreenAgent:
     async def _step(self, act: Action, shot) -> str:
         """Run one step; returns a reason to stop, or "" to go on."""
         label = act.why or act.action
+        if self.dry_run:
+            line = format_planned_step(self.steps + 1, act)
+            self.planned_steps.append(line)
+            self._show({
+                "kind": "plan",
+                "n": self.steps + 1,
+                "action": act.action,
+                "why": label,
+                "box": act.target_box,
+                "steps": list(self.planned_steps),
+            })
+            self.hooks.log(f"dry-run {line}")
+            self.done_steps.append(_describe(act) + " (dry-run: planned only)")
+            self.steps += 1
+            return ""
         self._show({"kind": "step", "n": self.steps + 1, "action": act.action, "why": label})
         if act.sx is not None:
             self.hooks.point(act.sx, act.sy, label)
@@ -541,6 +576,29 @@ class ScreenAgent:
             title = front(act.window) if front else None
             if not title:
                 act.why = f"{act.why} (no window called {act.window!r})".strip()
+
+
+def format_planned_step(n: int, act: Action) -> str:
+    """Format one planned dry-run step with its number, action and target element."""
+    if act.target is not None:
+        target = f"#{act.target} {act.control_label}".strip() if act.control_label else f"#{act.target}"
+    elif act.x is not None and act.y is not None:
+        target = f"({act.x:.0f}, {act.y:.0f})"
+    elif act.action == "key":
+        target = act.keys
+    elif act.action == "open":
+        target = act.app
+    elif act.action == "focus":
+        target = act.window
+    else:
+        target = ""
+    extra = f' "{act.text[:40]}"' if act.action == "type" else ""
+    base = f"{n}. {act.action}" + (f" {target}" if target else "") + extra
+    if act.why and act.why not in base:
+        base += f" — {act.why}"
+    if act.risky:
+        base += " [risky]"
+    return base
 
 
 def _describe(act: Action) -> str:

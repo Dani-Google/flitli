@@ -62,3 +62,11 @@ def match(text: str) -> Reflex | None:
             return None
         return Reflex("key", keys=combo, why=f"press {combo}")
     return None
+
+
+def format_plan(r: Reflex, step: int = 1) -> str:
+    """Format a matched reflex as a numbered dry-run plan step."""
+    if r.kind == "scroll":
+        direction = "up" if r.amount > 0 else "down"
+        return f"{step}. scroll {direction} ({r.amount:+d})"
+    return f"{step}. key {r.keys} ({r.why})"

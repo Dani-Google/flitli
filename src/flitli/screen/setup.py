@@ -28,7 +28,8 @@ def make_gui(cfg: Config, language: str, confirm: Callable[[str], bool],
              log: Callable[[str], None] = lambda s: None,
              point: Callable[[int, int, str], None] = lambda x, y, why: None,
              stopped: Callable[[], bool] = lambda: False,
-             show: Callable[[dict], None] = lambda e: None) -> Callable[[str], str]:
+             show: Callable[[dict], None] = lambda e: None,
+             dry_run: bool = False) -> Callable[[str], str]:
     """A function goal -> result text, for Hooks.gui. It never raises: when
     the screen agent can't run, the result says why, so the main agent can
     tell the person (in their language) or find another way."""
@@ -59,5 +60,5 @@ def make_gui(cfg: Config, language: str, confirm: Callable[[str], bool],
     agent = ScreenAgent(model, capture.take, control,
                         ScreenHooks(point=point, confirm=confirm, log=log, stopped=stopped, show=show),
                         language=languages.name(language) if language else "English",
-                        watcher=Watcher(), reader_factory=Reader, guard=guard)
+                        watcher=Watcher(), reader_factory=Reader, dry_run=dry_run, guard=guard)
     return agent.run
