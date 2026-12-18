@@ -130,8 +130,12 @@ def run_task(args, cfg: Config, task: str) -> int:
         print(f"error: {friendly(exc)}", file=sys.stderr)
         return 1
     if not args.quiet:
+        from .llm.pricing import format_inr
+
         tokens = f", {outcome.input_tokens:,} tokens in / {outcome.output_tokens:,} out" if outcome.input_tokens else ""
         print(f"({len(outcome.steps)} steps in {outcome.turns} turns{tokens})")
+        if outcome.cost_inr is not None:
+            print(f"Cost: {format_inr(outcome.cost_inr)}")
     if not outcome.done:
         print(outcome.summary)
         return 1
