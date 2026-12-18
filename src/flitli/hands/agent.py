@@ -29,7 +29,7 @@ from .. import languages
 from ..llm.base import Message
 from ..llm.pricing import cost_inr
 from . import apps, browser, shell
-from .filetree import FileTree
+from .filetree import FileTree, user_folders
 
 VERBS = ("run", "write", "app", "browser", "find", "tree", "gui", "ask", "say", "done")
 MAX_TURNS = 15
@@ -196,12 +196,19 @@ GUI_OFF = """only when nothing above can do it. No screen agent is running now: 
 
 def system_prompt(language: str, found_apps: dict[str, str], has_browser: bool, tree_summary: str, cwd: str,
                   has_screen: bool = False) -> str:
-    lang = languages.name(language) if language else "the language the user writes in"
+    lang = languages.name(language) if language else (
+        "the same language and the same script as the user's own message (first work out which language it is; "
+        "English when it is in English; an Indian language typed in Latin letters is answered in that language, "
+        "in Latin letters)")
+    places = "\n".join(f"  {name}: {path}" for name, path in user_folders().items())
     os_name = f"{platform.system()} {platform.release()}"
     return f"""You are Flitli, an agent that does tasks on the user's computer for people who are not technical.
 They only see the result. Do the task with as few steps as possible.
 
 Computer: {os_name}. Shell: {shell.shell_name()}. Home: {Path.home()}. Working folder: {cwd}. Date: {time.strftime('%Y-%m-%d')}.
+The user's own folders. When they say Desktop, Documents and so on, use exactly these, even if a folder with
+the same name exists elsewhere:
+{places}
 
 Write actions, one per line, and nothing else. Use the first one that can do the job:
   run "command"            one {shell.shell_name()} command. Its output comes back to you.
@@ -223,6 +230,11 @@ Write actions, one per line, and nothing else. Use the first one that can do the
 
 Rules:
 - Write every say, ask and done text in {lang}. Commands, paths and code stay as they are.
+- Begin your first reply with one short say that tells the user what you are about to do, e.g. that you are
+  opening VS Code and writing the game, then the actions in the same reply. Do not wait for an answer.
+- When the user asks for a program, script or game: write the file, open it in VS Code so they see the code
+  (app vscode "path"; Notepad if VS Code is not installed, even when they named Notepad), then start it so they
+  see it running.
 - Prefer run and app over browser, and browser over gui. Never use gui for files, folders, documents or settings.
 - Write files with write, in the folder the user named; if none, use the working folder.
 - Start programs that keep running (a game, an app window, a server) without waiting for them:
